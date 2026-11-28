@@ -86,6 +86,14 @@ pub(crate) fn component(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
+/// A branch is a Git ref name under `refs/heads/`, such as `team/fix/123`. The
+/// Linux removal inspection reads the branch back with the same rule.
+pub(crate) fn branch_name(name: &str) -> bool {
+    name.len() <= 1024
+        && !name.starts_with('-')
+        && !matches!(name, "HEAD" | "@")
+        && crate::inspection::ref_name(format!("refs/heads/{name}").as_bytes())
+}
 /// Turns free text into a `component`: unsafe characters become `-`.
 pub(crate) fn slug(text: &str) -> Option<String> {
     let mut out = String::new();
@@ -1959,8 +1967,7 @@ fn normalize(config: &Config, mut r: Start) -> io::Result<Start> {
     }
     r.owner = Some(actor.clone());
     let branch = r.branch.clone().unwrap_or_else(|| r.task.clone());
-    if !component(&branch)
-        || branch.ends_with(".lock")
+    if !branch_name(&branch)
         || r.base.starts_with('-')
         || r.base.contains("..")
         || r.base.chars().any(char::is_whitespace)
