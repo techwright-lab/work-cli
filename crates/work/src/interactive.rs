@@ -20,6 +20,8 @@ pub(crate) struct Checkout {
     pub path: std::path::PathBuf,
     pub state: String,
     pub task_finished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<crate::finish::Outcome>,
     pub charged: bool,
     pub reason: Option<String>,
     pub next_action: &'static str,
@@ -138,14 +140,19 @@ pub(crate) fn status(config: &Config) -> Result<Status> {
         {
             return Err(StoreError::Invalid);
         }
-        let task_finished = !crate::finish::task_open(&store.conn, checkout)?;
+        let outcome = crate::finish::outcome(&store.conn, checkout)?;
+        let task_finished = outcome.is_some();
         let charged = state != "retired";
         let removal = crate::removal_journal::history(&store.conn, checkout)?;
         let mut reason = allocation.as_ref().and_then(|a| a.reason.clone());
         let next_action = match removal.as_ref().map(|h| h.phase.as_str()) {
             Some("intent") => {
                 reason = Some("removal outcome unknown; charge retained".into());
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos")
+                    || removal
+                        .as_ref()
+                        .is_some_and(|h| h.record.discarded.is_some())
+                {
                     "fix the cause, then run work remove TASK_OR_ID --confirm-stopped again"
                 } else {
                     "manual investigation required; removal will not replay"
@@ -176,6 +183,7 @@ pub(crate) fn status(config: &Config) -> Result<Status> {
             path: allocation.map(|a| a.destination).unwrap_or_default(),
             state,
             task_finished,
+            outcome,
             charged,
             reason,
             next_action,

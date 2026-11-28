@@ -17,6 +17,28 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE task_finishes(
  checkout TEXT PRIMARY KEY REFERENCES checkouts(id), operation TEXT NOT NULL UNIQUE,
  record TEXT NOT NULL); PRAGMA user_version=9;";
 
+/// How the task ended, as the caller states it at finish. Every outcome lets
+/// the checkout be removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    #[default]
+    Succeeded,
+    Failed,
+    Abandoned,
+}
+impl Outcome {
+    fn is_succeeded(&self) -> bool {
+        *self == Self::Succeeded
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Freeze {
@@ -47,6 +69,9 @@ struct Receipt {
     local_freeze: Freeze,
     delivery: Option<Delivery>,
     reason: Option<String>,
+    /// A receipt written before outcomes existed, or by a plain finish, is a success.
+    #[serde(default, skip_serializing_if = "Outcome::is_succeeded")]
+    outcome: Outcome,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunOutcome {
@@ -73,6 +98,7 @@ pub struct Report {
     pub operation: Uuid,
     pub task_finished: bool,
     pub task_completion: work_contract::TaskCompletion,
+    pub outcome: Outcome,
     pub run_outcomes: Vec<RunOutcome>,
     pub local_freeze: Freeze,
     pub delivery: Option<Delivery>,
@@ -99,6 +125,7 @@ fn report(r: Receipt, run_outcomes: Vec<RunOutcome>) -> Report {
         operation: r.operation,
         task_finished: true,
         task_completion: work_contract::TaskCompletion::Finished,
+        outcome: r.outcome,
         run_outcomes,
         local_freeze: r.local_freeze,
         delivery: r.delivery,
@@ -287,6 +314,10 @@ pub(crate) fn operation_reserved(conn: &Connection, operation: &str) -> Result<b
 pub(crate) fn task_open(conn: &Connection, checkout: Uuid) -> Result<bool> {
     Ok(load(conn, checkout)?.is_none())
 }
+/// The recorded outcome of a finished task; `None` while the task is open.
+pub(crate) fn outcome(conn: &Connection, checkout: Uuid) -> Result<Option<Outcome>> {
+    Ok(load(conn, checkout)?.map(|r| r.outcome))
+}
 /// Initial interactive removal deliberately excludes every historical run mode.
 pub(crate) fn interactive_completion(
     conn: &Connection,
@@ -375,6 +406,7 @@ pub fn finish_with_sink_observed(
         config,
         checkout,
         Mode::Library(sink),
+        Outcome::Succeeded,
         boundary,
     )
 }
@@ -387,6 +419,7 @@ fn finish_internal(
     config: &Config,
     checkout: Uuid,
     mode: Mode<'_>,
+    outcome: Outcome,
     mut boundary: impl FnMut(&str),
 ) -> Result<Report> {
     uuid7(checkout)?;
@@ -455,6 +488,7 @@ fn finish_internal(
         checkout,
         &mode,
         (proof.as_ref(), physical),
+        outcome,
         &mut boundary,
         &lock,
     )?;
@@ -684,17 +718,27 @@ pub fn finish(config: &Config, checkout: Uuid) -> Result<Report> {
         &crate::git::GitInvocation::new(None, config.git_path.clone()),
         config,
         checkout,
+        Outcome::Succeeded,
     )
 }
+/// A repeated finish returns the first receipt, whatever `outcome` it names.
 pub(crate) fn finish_with_git(
     invocation: &crate::git::GitInvocation,
     config: &Config,
     checkout: Uuid,
+    outcome: Outcome,
 ) -> Result<Report> {
     invocation
         .configure(config.git_path.clone())
         .map_err(|_| StoreError::Invalid)?;
-    finish_internal(invocation, config, checkout, Mode::Integrated, |_| {})
+    finish_internal(
+        invocation,
+        config,
+        checkout,
+        Mode::Integrated,
+        outcome,
+        |_| {},
+    )
 }
 struct CapturedFinish<'a> {
     config: &'a Config,
@@ -797,6 +841,7 @@ fn guard_unconfigured_capture(conn: &Connection, checkout: Uuid) -> Result<()> {
     }
     Ok(())
 }
+#[allow(clippy::too_many_arguments)] // The outcome is the caller's statement; keep it beside the evidence.
 fn prepare(
     config: &Config,
     store: &mut Store,
@@ -806,6 +851,7 @@ fn prepare(
         Option<&captured::Completion>,
         Option<allocate::PhysicalObservation>,
     ),
+    outcome: Outcome,
     boundary: &mut impl FnMut(&str),
     lease: &allocate::AuthorityLease,
 ) -> Result<Receipt> {
@@ -894,6 +940,7 @@ fn prepare(
             Some(Delivery::NotConfigured)
         },
         reason: None,
+        outcome,
     };
     #[cfg(test)]
     crate::retirement_journal::tests::observe_late(
@@ -1203,6 +1250,7 @@ json.dump(json.load(open({response:?})),sys.stdout)
                 a.checkout,
                 &Mode::Integrated,
                 (Some(&proof), None),
+                Outcome::Succeeded,
                 &mut |boundary| {
                     if change == "near_commit" && boundary == "before_commit" {
                         std::thread::sleep(std::time::Duration::from_millis(2100));
@@ -1277,6 +1325,7 @@ json.dump(json.load(open({response:?})),sys.stdout)
                     a.checkout,
                     &Mode::Integrated,
                     (Some(&proof), None),
+                    Outcome::Succeeded,
                     &mut |_| {},
                     &lease,
                 );
@@ -1466,6 +1515,7 @@ json.dump(json.load(open({response:?})),sys.stdout)
                 &cfg,
                 a.checkout,
                 Mode::Integrated,
+                Outcome::Succeeded,
                 |boundary| {
                     if boundary == "external_frozen" {
                         // Verify genuine committed task and typed FINISH truth before
@@ -1879,6 +1929,7 @@ json.dump(json.load(open({response:?})),sys.stdout)
                     local_freeze: Freeze::NotConfigured,
                     delivery: Some(Delivery::NotConfigured),
                     reason: None,
+                    outcome: Outcome::Succeeded,
                 };
                 tx.execute(
                     "INSERT INTO task_finishes VALUES(?1,?2,?3)",

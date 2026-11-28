@@ -289,6 +289,11 @@ behavior above.
   removal event, then runs `git worktree remove --force`, on Linux and on macOS.
   Commits stay: the branch and the preserved refs keep them. A locked worktree
   still refuses. Repeat an interrupted removal with the same options.
+- `finish --outcome succeeded|failed|abandoned` records how the task ended.
+  A plain `finish` records `succeeded`. `finish` and `status --json` show the
+  outcome, and `remove` accepts each one. A repeated `finish` keeps the first
+  outcome and refuses a different one. `remove` before `finish` names the
+  command to run.
 
 ## Existing installations
 

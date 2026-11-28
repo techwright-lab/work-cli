@@ -304,3 +304,66 @@ fn without_discard_local_content_still_holds_the_removal() {
     assert!(checkout.join("half.txt").is_file());
     assert_eq!(f.charged(), 1);
 }
+
+#[test]
+fn each_outcome_is_recorded_and_lets_the_checkout_go() {
+    let f = Fixture::new();
+    for outcome in ["succeeded", "failed", "abandoned"] {
+        let task = format!("run-{outcome}");
+        let checkout = f.start(&task, &[]);
+        fs::write(checkout.join("half.txt"), "half\n").unwrap();
+        let finished = f.json(&["finish", &task, "--outcome", outcome]);
+        assert_eq!(finished["outcome"], outcome);
+        assert_eq!(finished["task_finished"], true);
+        let status = f.json(&["status", "--json"]);
+        let row = status["checkouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task"] == task.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(row["outcome"], outcome);
+        let removed = f.json(&["remove", &task, "--confirm-stopped", "--discard"]);
+        assert_eq!(removed["outcome"], "removed");
+        assert!(!checkout.exists());
+    }
+    assert_eq!(f.charged(), 0);
+}
+
+#[test]
+fn a_plain_finish_records_success() {
+    let f = Fixture::new();
+    f.start("plain", &[]);
+    assert_eq!(f.json(&["finish", "plain"])["outcome"], "succeeded");
+}
+
+#[test]
+fn removal_before_finish_names_the_command_to_run() {
+    let f = Fixture::new();
+    let checkout = f.start("open", &[]);
+    let stderr = f.refused(&["remove", "open", "--confirm-stopped", "--discard"]);
+    assert!(stderr.contains("task not finished"), "{stderr}");
+    assert!(stderr.contains("work finish"), "{stderr}");
+    assert!(checkout.exists());
+    assert_eq!(f.charged(), 1);
+    let status = f.json(&["status", "--json"]);
+    assert!(status["checkouts"][0].get("outcome").is_none());
+}
+
+#[test]
+fn the_first_outcome_stays() {
+    let f = Fixture::new();
+    f.start("t", &[]);
+    f.json(&["finish", "t", "--outcome", "failed"]);
+    let stderr = f.refused(&["finish", "t", "--outcome", "succeeded"]);
+    assert!(
+        stderr.contains("finished earlier with outcome failed"),
+        "{stderr}"
+    );
+    assert_eq!(f.json(&["finish", "t"])["outcome"], "failed");
+    assert_eq!(
+        f.json(&["finish", "t", "--outcome", "failed"])["outcome"],
+        "failed"
+    );
+}

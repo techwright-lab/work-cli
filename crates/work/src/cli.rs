@@ -141,6 +141,9 @@ enum Command {
     Finish {
         #[arg(value_name = "task-or-checkout-id")]
         checkout: String,
+        /// How the task ended; each outcome permits removal [default: succeeded]
+        #[arg(long, value_enum)]
+        outcome: Option<crate::finish::Outcome>,
     },
     /// Run an explicitly attributed command in a verified allocated checkout
     #[command(hide = true)]
@@ -547,12 +550,17 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 std::process::exit(1);
             }
         }
-        Command::Finish { checkout } => {
+        Command::Finish { checkout, outcome } => {
             let result = Config::load()
                 .map_err(|_| crate::store::StoreError::Unsafe)
                 .and_then(|config| {
                     let id = crate::interactive::resolve_finish(&config, &checkout)?;
-                    crate::finish::finish_with_git(&invocation, &config, id)
+                    crate::finish::finish_with_git(
+                        &invocation,
+                        &config,
+                        id,
+                        outcome.unwrap_or_default(),
+                    )
                 });
             match result {
                 Ok(report) => {
@@ -560,6 +568,13 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         "{}",
                         serde_json::to_string(&report).expect("finish serialization")
                     );
+                    if outcome.is_some_and(|outcome| outcome != report.outcome) {
+                        eprintln!(
+                            "finish refused: the task was finished earlier with outcome {}; the record keeps it",
+                            report.outcome.name()
+                        );
+                        std::process::exit(1);
+                    }
                     if report.is_held() {
                         std::process::exit(1);
                     }

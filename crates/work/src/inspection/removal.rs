@@ -56,6 +56,9 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
 }
 fn completion(store: &Store, checkout: Uuid) -> Result<crate::allocate::Allocation> {
     let _phase = store.sql_phase();
+    if checked(crate::finish::task_open(&store.conn, checkout))? {
+        return Err("task not finished; record its end with work finish TASK_OR_ID --outcome succeeded|failed|abandoned, then run the same command again; capacity held".into());
+    }
     checked(crate::finish::interactive_completion(&store.conn, checkout))
 }
 fn history(store: &Store, checkout: Uuid) -> Result<Option<journal::History>> {

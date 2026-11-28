@@ -51,8 +51,10 @@ task completion, stopped-writer confirmation and removal as separate decisions.
    Preserve unfinished changes and report their disposition; do not fabricate
    completion to recover capacity. Commit/push only within the user's authority.
 2. Stop task-owned background processes and leave the checkout. Record
-   `work finish TASK_OR_UUID` only after the task is complete. Expect files and
-   quota to remain: finish is not process-quiescence or deletion proof.
+   `work finish TASK_OR_UUID` only after the task is complete. For a task that
+   failed or stopped, record `--outcome failed` or `--outcome abandoned`; never
+   record success to recover capacity. Expect files and quota to remain: finish
+   is not process-quiescence or deletion proof.
 3. Preview with `work remove TASK_OR_UUID` and report the exact selected path,
    outcome, holds, retained charge and preservation limitations to the operator.
    On macOS, Git refuses a checkout with modified or untracked files. The preview
