@@ -19,6 +19,43 @@ pub(crate) struct Record {
     pub parent: (u64, u64),
     pub private_parent: (u64, u64),
     pub roots: Vec<String>,
+    /// Local content that the caller said removal can delete (`--discard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded: Option<Discarded>,
+}
+/// What `--discard` deleted, by kind. Paths are listed up to a limit; the count
+/// is complete. A wholly untracked or ignored directory is one entry.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Discarded {
+    pub tracked: Listed,
+    pub untracked: Listed,
+    pub ignored: Listed,
+    pub private_git: Listed,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Listed {
+    pub count: u64,
+    pub paths: Vec<String>,
+}
+const LISTED_PATHS: usize = 100;
+const LISTED_BYTES: usize = 16 * 1024;
+impl Listed {
+    pub(crate) fn new(mut all: Vec<String>) -> Self {
+        all.sort();
+        let count = all.len() as u64;
+        let mut bytes = 0;
+        let paths = all
+            .into_iter()
+            .take(LISTED_PATHS)
+            .take_while(|path| {
+                bytes += path.len();
+                bytes <= LISTED_BYTES
+            })
+            .collect();
+        Self { count, paths }
+    }
 }
 pub(crate) struct History {
     pub operation: Uuid,

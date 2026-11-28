@@ -90,6 +90,9 @@ enum Command {
         /// Confirm that all agents, editors and other writers have stopped
         #[arg(long)]
         confirm_stopped: bool,
+        /// Delete changed, untracked and ignored files; the removal record lists them
+        #[arg(long)]
+        discard: bool,
     },
     /// Observe checkout content; no deletion permission. Only --record writes provenance
     Inspect {
@@ -301,12 +304,19 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
         Command::Remove {
             checkout,
             confirm_stopped,
+            discard,
         } => {
             let result = (|| {
                 let config = Config::load().map_err(|e| e.to_string())?;
                 let id =
                     crate::interactive::resolve(&config, &checkout).map_err(|e| e.to_string())?;
-                crate::inspection::removal::command(&invocation, &config, id, confirm_stopped)
+                crate::inspection::removal::command(
+                    &invocation,
+                    &config,
+                    id,
+                    confirm_stopped,
+                    discard,
+                )
             })();
             match result {
                 Ok(report) => println!(

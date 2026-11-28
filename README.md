@@ -281,6 +281,14 @@ behavior above.
   `ROOT/REPOSITORY/TASK`. `PATH` is inside a configured root, is absent or an
   empty folder, has no symbolic link, and is not inside another checkout or
   repository. A repeated `start` of a live task must name the same path.
+- `remove --discard` is the caller's statement that local content can go. The
+  preview lists it in `discarded`: changed and staged files (`tracked`),
+  `untracked` and `ignored` files, and files of the caller in the checkout's
+  private Git folder (`private_git`), each with a complete count and the first
+  paths. With `--confirm-stopped --discard`, Work records that list in the
+  removal event, then runs `git worktree remove --force`, on Linux and on macOS.
+  Commits stay: the branch and the preserved refs keep them. A locked worktree
+  still refuses. Repeat an interrupted removal with the same options.
 
 ## Existing installations
 

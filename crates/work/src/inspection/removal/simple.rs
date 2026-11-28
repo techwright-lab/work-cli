@@ -1,7 +1,10 @@
 //! Removal on macOS. `git worktree remove` without force refuses modified and
 //! untracked files, so Git's own check replaces the retained inspection. Git
-//! deletes ignored files silently, so the preview lists them first.
+//! deletes ignored files silently, so the preview lists them first. With
+//! `--discard` (on Linux and macOS) the caller accepts the loss of local
+//! content: Work records what it deletes, then Git removes with `--force`.
 use super::*;
+use crate::removal_journal::{Discarded, Listed};
 
 const SHOWN_PATHS: usize = 10;
 // A removal killed part way leaves a half-deleted checkout, so allow a large tree.
@@ -128,9 +131,19 @@ fn listed(paths: &[String]) -> String {
     }
     text
 }
-/// Refuses modified and untracked files; returns the ignored files. A wholly
-/// untracked or ignored directory is one entry that ends in `/`.
-fn clean(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result<Vec<String>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Tracked,
+    Untracked,
+    Ignored,
+}
+/// Local content in `git status` order. A wholly untracked or ignored directory
+/// is one entry that ends in `/`.
+fn content(
+    invocation: &Invocation,
+    a: &Allocation,
+    excludes: &[String],
+) -> Result<Vec<(Kind, String)>> {
     let output = success(
         invocation,
         Some(&a.destination),
@@ -146,22 +159,35 @@ fn clean(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result
             ],
         ),
     )?;
-    let (mut held, mut ignored) = (Vec::new(), Vec::new());
+    let mut entries = Vec::new();
     let mut fields = output.split(|c| *c == 0).filter(|f| !f.is_empty());
     while let Some(field) = fields.next() {
         if field.len() < 4 || field[2] != b' ' {
             return Err("unexpected git status output".into());
         }
         let (code, path) = (&field[..2], printable(&field[3..]));
-        if code == b"!!" {
-            ignored.push(path);
-            continue;
-        }
+        let kind = match code {
+            b"!!" => Kind::Ignored,
+            b"??" => Kind::Untracked,
+            _ => Kind::Tracked,
+        };
         // A rename or copy entry is followed by its source path.
         if code.iter().any(|c| matches!(c, b'R' | b'C')) {
             fields.next();
         }
-        held.push(path);
+        entries.push((kind, path));
+    }
+    Ok(entries)
+}
+/// Refuses modified and untracked files; returns the ignored files.
+fn clean(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result<Vec<String>> {
+    let (mut held, mut ignored) = (Vec::new(), Vec::new());
+    for (kind, path) in content(invocation, a, excludes)? {
+        if kind == Kind::Ignored {
+            ignored.push(path);
+        } else {
+            held.push(path);
+        }
     }
     if !held.is_empty() {
         return Err(format!(
@@ -170,6 +196,50 @@ fn clean(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result
         ));
     }
     Ok(ignored)
+}
+/// Everything that removal with `--force` deletes and no commit holds: the
+/// content, and files of the caller in the private Git folder.
+fn discarded(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result<Discarded> {
+    let entries = content(invocation, a, excludes)?;
+    let of = |kind| {
+        Listed::new(
+            entries
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, path)| path.clone())
+                .collect(),
+        )
+    };
+    let mut private = Vec::new();
+    let folder = std::fs::read_dir(&identity(a)?.private_git_dir)
+        .map_err(|e| format!("private Git folder: {e}; capacity held"))?;
+    for entry in folder {
+        let name = entry
+            .map_err(|e| format!("private Git folder: {e}; capacity held"))?
+            .file_name();
+        if !PRIVATE_GIT_FILES.contains(&name.as_bytes()) {
+            private.push(printable(name.as_bytes()));
+        }
+    }
+    Ok(Discarded {
+        tracked: of(Kind::Tracked),
+        untracked: of(Kind::Untracked),
+        ignored: of(Kind::Ignored),
+        private_git: Listed::new(private),
+    })
+}
+/// The content check of this removal: Git's refusal, or the caller's discard.
+fn observe(
+    invocation: &Invocation,
+    a: &Allocation,
+    excludes: &[String],
+    discard: bool,
+) -> Result<(Vec<String>, Option<Discarded>)> {
+    if discard {
+        Ok((Vec::new(), Some(discarded(invocation, a, excludes)?)))
+    } else {
+        Ok((clean(invocation, a, excludes)?, None))
+    }
 }
 fn object_id(text: &str) -> Result<String> {
     if !matches!(text.len(), 40 | 64)
@@ -258,13 +328,25 @@ fn on_branches(invocation: &Invocation, a: &Allocation, preserved: &[String]) ->
     }
     Ok(())
 }
-fn preview(a: &Allocation, roots: &[String], ignored: Vec<String>) -> Report {
+fn preview(
+    a: &Allocation,
+    roots: &[String],
+    (ignored, discarded): (Vec<String>, Option<Discarded>),
+) -> Report {
     let mut preview = report(a.checkout, a.destination.clone(), roots, false);
-    if !ignored.is_empty() {
+    if discarded.is_some() {
+        preview.next_action = "removal deletes the local content counted in discarded; stop all agents and editors, then repeat with --confirm-stopped --discard";
+    } else if !ignored.is_empty() {
         preview.next_action = "removal deletes the ignored files listed; stop all agents and editors, then repeat with --confirm-stopped";
     }
     preview.ignored_files = ignored;
+    preview.discarded = discarded;
     preview
+}
+fn removed(a: &Allocation, record: &Record) -> Report {
+    let mut removed = report(a.checkout, a.destination.clone(), &record.roots, true);
+    removed.discarded = record.discarded.clone();
+    removed
 }
 fn present(a: &Allocation) -> Result<bool> {
     match std::fs::symlink_metadata(&a.destination) {
@@ -330,31 +412,32 @@ fn gone(invocation: &Invocation, a: &Allocation) -> Result<()> {
     }
     Ok(())
 }
-fn remove(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result<()> {
+fn remove(invocation: &Invocation, a: &Allocation, excludes: &[String], force: bool) -> Result<()> {
     let common = identity(a)?
         .common_git_dir
         .to_str()
         .ok_or("unsupported common path")?;
     let destination = a.destination.to_str().ok_or("unsupported checkout path")?;
     // Git's own check runs `git status` with the repository's untracked-file
-    // setting; `no` would let it delete untracked files.
+    // setting; `no` would let it delete untracked files. One `--force` deletes
+    // local content; a locked worktree still refuses.
+    let mut args = vec![
+        "-c",
+        "status.showUntrackedFiles=normal",
+        "--git-dir",
+        common,
+        "worktree",
+        "remove",
+    ];
+    if force {
+        args.push("--force");
+    }
+    args.extend(["--", destination]);
     let output = run(
         invocation,
         None,
         "git worktree remove",
-        &with(
-            excludes,
-            &[
-                "-c",
-                "status.showUntrackedFiles=normal",
-                "--git-dir",
-                common,
-                "worktree",
-                "remove",
-                "--",
-                destination,
-            ],
-        ),
+        &with(excludes, &args),
     )?;
     if !output.status.success() {
         let reason = crate::git::failure_reason("git worktree remove refused", &output.stderr);
@@ -370,6 +453,7 @@ pub(crate) fn command(
     config: &Config,
     checkout: Uuid,
     confirmed: bool,
+    discard: bool,
 ) -> Result<Report> {
     invocation
         .configure(config.git_path.clone())
@@ -395,13 +479,14 @@ pub(crate) fn command(
     // The budget's deadline covers only record and publish, never a Git run.
     let (operation, record) = match history(&store, checkout)? {
         None => {
-            let ignored = clean(invocation, a, &excludes)?;
+            let observed = observe(invocation, a, &excludes, discard)?;
             let roots = roots(invocation, a)?;
             if !confirmed {
-                return Ok(preview(a, &roots, ignored));
+                return Ok(preview(a, &roots, observed));
             }
             let mut b = Budget::with_git(invocation);
-            let record = record(&store, a, roots, &mut b)?;
+            let mut record = record(&store, a, roots, &mut b)?;
+            record.discarded = observed.1;
             preserve_head(invocation, a, &record.roots)?;
             checked(common.revalidate(&store))?;
             checked(guard.revalidate(&store))?;
@@ -434,21 +519,24 @@ pub(crate) fn command(
                         &mut b,
                     )?;
                 }
-                return Ok(report(
-                    checkout,
-                    a.destination.clone(),
-                    &h.record.roots,
-                    true,
-                ));
+                return Ok(removed(a, &h.record));
             }
             (true, true) => {
-                let ignored = clean(invocation, a, &excludes)?;
+                if discard != h.record.discarded.is_some() {
+                    return Err(format!(
+                        "the interrupted removal was recorded {} --discard; repeat it with the same options; capacity held",
+                        if discard { "without" } else { "with" }
+                    ));
+                }
+                let observed = observe(invocation, a, &excludes, discard)?;
                 on_branches(invocation, a, &h.record.roots)?;
                 if !confirmed {
-                    return Ok(preview(a, &h.record.roots, ignored));
+                    return Ok(preview(a, &h.record.roots, observed));
                 }
                 let roots = h.record.roots.clone();
-                if record(&store, a, roots, &mut Budget::with_git(invocation))? != h.record {
+                let mut fresh = record(&store, a, roots, &mut Budget::with_git(invocation))?;
+                fresh.discarded = h.record.discarded.clone();
+                if fresh != h.record {
                     return Err("checkout changed since the interrupted removal; capacity held; correct it by hand".into());
                 }
                 preserve_head(invocation, a, &h.record.roots)?;
@@ -481,19 +569,14 @@ pub(crate) fn command(
                     &mut b,
                 )?;
             }
-            return Ok(report(
-                checkout,
-                a.destination.clone(),
-                &h.record.roots,
-                true,
-            ));
+            return Ok(removed(a, &h.record));
         }
     };
     #[cfg(test)]
     super::tests::boundary("after_intent")?;
     checked(common.revalidate(&store))?;
     checked(guard.revalidate(&store))?;
-    remove(invocation, a, &excludes)?;
+    remove(invocation, a, &excludes, record.discarded.is_some())?;
     #[cfg(test)]
     super::tests::boundary("after_native")?;
     gone(invocation, a)?;
@@ -514,5 +597,5 @@ pub(crate) fn command(
     publish(
         &mut store, &guard, a, operation, &record, "removed", None, &mut b,
     )?;
-    Ok(report(checkout, a.destination.clone(), &record.roots, true))
+    Ok(removed(a, &record))
 }
