@@ -29,6 +29,8 @@ pub(crate) struct Report {
     pub next_action: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discarded: Option<journal::Discarded>,
 }
 fn references(checkout: Uuid, roots: &[String]) -> Vec<String> {
     roots
@@ -49,6 +51,7 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
             "stop all agents and editors, then repeat with --confirm-stopped"
         },
         ignored_files: Vec::new(),
+        discarded: None,
     }
 }
 fn completion(store: &Store, checkout: Uuid) -> Result<crate::allocate::Allocation> {
@@ -99,19 +102,7 @@ fn clean(
     checked(recovery_refs::sync::persistent_manifest(&inputs.common))?;
     let b = &mut captured.budget;
     for name in checked(inputs.private.list(b"", b))? {
-        if ![
-            b"HEAD".as_slice(),
-            b"index",
-            b"commondir",
-            b"gitdir",
-            b"work-lease.json",
-            b"ORIG_HEAD",
-            b"logs",
-            b"refs",
-            b"COMMIT_EDITMSG",
-        ]
-        .contains(&name.as_slice())
-        {
+        if !PRIVATE_GIT_FILES.contains(&name.as_slice()) {
             return Err("unsupported private Git artifact; retained for inspection".into());
         }
         if name == b"logs"
@@ -152,6 +143,19 @@ fn clean(
     checked(physical.recheck(b)).map_err(|e| format!("retained physical recheck: {e}"))?;
     Ok((captured, roots))
 }
+/// The files of a checkout's private Git folder that removal accepts without
+/// `--discard`. Any other file belongs to a caller.
+const PRIVATE_GIT_FILES: [&[u8]; 9] = [
+    b"HEAD",
+    b"index",
+    b"commondir",
+    b"gitdir",
+    b"work-lease.json",
+    b"ORIG_HEAD",
+    b"logs",
+    b"refs",
+    b"COMMIT_EDITMSG",
+];
 fn identity(a: &crate::allocate::Allocation) -> Result<&crate::identity::CheckoutIdentity> {
     a.identity
         .as_ref()
@@ -186,6 +190,7 @@ fn record(
         parent: parent.root_dev_ino(),
         private_parent: private_parent.root_dev_ino(),
         roots,
+        discarded: None,
     })
 }
 #[cfg(not(target_os = "macos"))]
@@ -377,8 +382,8 @@ fn publish(
     commit(tx)
 }
 // The Linux inspection path needs kernel features that macOS lacks. On macOS,
-// Git's own refusal of modified and untracked files is the safety check.
-#[cfg(target_os = "macos")]
+// Git's own refusal of modified and untracked files is the safety check. When
+// the caller discards local content, both platforms use Git's own removal.
 mod simple;
 #[cfg(target_os = "macos")]
 pub(crate) use simple::command;
@@ -388,7 +393,11 @@ pub(crate) fn command(
     config: &Config,
     checkout: Uuid,
     confirmed: bool,
+    discard: bool,
 ) -> Result<Report> {
+    if discard {
+        return simple::command(invocation, config, checkout, confirmed, true);
+    }
     invocation
         .configure(config.git_path.clone())
         .map_err(|_| "Git selector changed")?;
@@ -410,6 +419,11 @@ pub(crate) fn command(
         &identity(a)?.common_git_dir,
     ))?;
     if let Some(h) = history(&store, checkout)? {
+        if h.record.discarded.is_some() {
+            // A discard removal continues, or is reported, on its own path.
+            drop((common, guard, store));
+            return simple::command(invocation, config, checkout, confirmed, discard);
+        }
         if h.phase == "intent" {
             return Err("previous removal outcome unknown; capacity held; manual investigation required (no replay)".into());
         }
@@ -703,6 +717,32 @@ mod tests {
             assert!(!f.allocation.destination.exists(), "{stage}");
             assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
         }
+    }
+    #[test]
+    fn interrupted_discard_completes_only_with_the_same_options() {
+        #[cfg(target_os = "macos")]
+        let f = ManagedFixture::recovery("sha1", "2");
+        #[cfg(not(target_os = "macos"))]
+        let f = ManagedFixture::new("sha1", "2");
+        let half = f.allocation.destination.join("half.txt");
+        std::fs::write(&half, "half\n").unwrap();
+        json(invoke(&f, &["finish", "inspection"], None));
+        let discard = ["remove", "inspection", "--confirm-stopped", "--discard"];
+        let interrupted = invoke(&f, &discard, Some("after_intent"));
+        assert!(!interrupted.status.success(), "{interrupted:?}");
+        assert!(half.is_file());
+        let plain = invoke(&f, &["remove", "inspection", "--confirm-stopped"], None);
+        assert!(!plain.status.success(), "{plain:?}");
+        assert!(
+            String::from_utf8_lossy(&plain.stderr).contains("recorded with --discard"),
+            "{plain:?}"
+        );
+        assert!(half.is_file());
+        let removed = json(invoke(&f, &discard, None));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["discarded"]["untracked"]["paths"][0], "half.txt");
+        assert!(!f.allocation.destination.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
     }
     #[test]
     fn sha256_local_history_is_preserved() {

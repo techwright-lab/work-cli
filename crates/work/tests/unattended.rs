@@ -241,3 +241,66 @@ fn an_unsafe_requested_destination_is_refused_before_a_charge() {
     assert!(full.join("keep.txt").is_file());
     assert_eq!(f.charged(), 1);
 }
+
+/// A run that failed: a commit, then changed, staged, untracked and ignored
+/// files, and a file of the caller in the private Git folder.
+fn leave_local_content(checkout: &Path) -> String {
+    fs::write(checkout.join("done.txt"), "done\n").unwrap();
+    git(checkout, &["add", "done.txt"]);
+    git(checkout, &["commit", "-q", "-m", "done"]);
+    let head = git(checkout, &["rev-parse", "HEAD"]);
+    fs::write(checkout.join("tracked.txt"), "changed\n").unwrap();
+    fs::write(checkout.join("staged.txt"), "staged\n").unwrap();
+    git(checkout, &["add", "staged.txt"]);
+    fs::write(checkout.join("half.txt"), "half\n").unwrap();
+    fs::create_dir_all(checkout.join("vendor/bundle")).unwrap();
+    fs::write(checkout.join("vendor/bundle/gem.rb"), "gem\n").unwrap();
+    fs::write(checkout.join("run.log"), "log\n").unwrap();
+    let private = git(checkout, &["rev-parse", "--absolute-git-dir"]);
+    fs::write(Path::new(&private).join("fixer-trailers"), "Agent-Run: x\n").unwrap();
+    head
+}
+
+#[test]
+fn discard_removes_local_content_and_records_what_it_deleted() {
+    let f = Fixture::new();
+    let checkout = f.start("fixer-7", &["--branch", "foreman/fixer/7"]);
+    let head = leave_local_content(&checkout);
+    f.json(&["finish", "fixer-7"]);
+
+    let preview = f.json(&["remove", "fixer-7", "--discard"]);
+    assert_eq!(preview["outcome"], "preview");
+    assert!(checkout.join("half.txt").is_file());
+    let expected = serde_json::json!({
+        "tracked": {"count": 2, "paths": ["staged.txt", "tracked.txt"]},
+        "untracked": {"count": 1, "paths": ["half.txt"]},
+        "ignored": {"count": 2, "paths": ["run.log", "vendor/"]},
+        "private_git": {"count": 1, "paths": ["fixer-trailers"]},
+    });
+    assert_eq!(preview["discarded"], expected);
+
+    let removed = f.json(&["remove", "fixer-7", "--confirm-stopped", "--discard"]);
+    assert_eq!(removed["outcome"], "removed");
+    assert_eq!(removed["discarded"], expected);
+    assert!(!checkout.exists());
+    assert_eq!(f.charged(), 0);
+    let preserved = removed["preserved_refs"][0].as_str().unwrap();
+    assert_eq!(git(&f.repo, &["rev-parse", preserved]), head);
+    assert_eq!(git(&f.repo, &["rev-parse", "foreman/fixer/7"]), head);
+
+    // The stored removal record answers a repeated command.
+    let again = f.json(&["remove", "fixer-7", "--confirm-stopped"]);
+    assert_eq!(again["outcome"], "removed");
+    assert_eq!(again["discarded"], expected);
+}
+
+#[test]
+fn without_discard_local_content_still_holds_the_removal() {
+    let f = Fixture::new();
+    let checkout = f.start("fixer-8", &[]);
+    leave_local_content(&checkout);
+    f.json(&["finish", "fixer-8"]);
+    f.refused(&["remove", "fixer-8", "--confirm-stopped"]);
+    assert!(checkout.join("half.txt").is_file());
+    assert_eq!(f.charged(), 1);
+}
