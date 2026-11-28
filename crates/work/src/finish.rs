@@ -150,14 +150,7 @@ fn allocation(conn: &Connection, checkout: Uuid) -> Result<(allocate::Allocation
         || a.request.task != task
         || identity.common_git_dir != std::path::Path::new(&repository)
         || identity.path != a.destination
-        || !a
-            .request
-            .root
-            .as_ref()
-            .zip(a.request.repository.as_ref())
-            .is_some_and(|(root, repository)| {
-                allocate::recorded_destination(root, repository, &task, &a.destination)
-            })
+        || !allocate::recorded_destination(&a.request, &a.destination)
     {
         return Err(StoreError::Invalid);
     }
@@ -1835,6 +1828,7 @@ json.dump(json.load(open({response:?})),sys.stdout)
                         branch: Some(task.clone()),
                         base: "main".into(),
                         reuse_branch: false,
+                        destination: None,
                     },
                     destination,
                     base_commit: "a".repeat(40),
@@ -2000,6 +1994,7 @@ json.dump(json.load(open({response:?})),sys.stdout)
                 branch: Some("topic".into()),
                 base: "main".into(),
                 reuse_branch: false,
+                destination: None,
             },
             destination: root,
             base_commit: "base".into(),

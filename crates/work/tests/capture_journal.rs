@@ -30,6 +30,7 @@ fn fixture() -> (tempfile::TempDir, work_cli::store::Store, Uuid) {
         branch: Some("task".into()),
         base: "main".into(),
         reuse_branch: false,
+        destination: None,
     };
     let allocation = work_cli::allocate::Allocation {
         checkout,

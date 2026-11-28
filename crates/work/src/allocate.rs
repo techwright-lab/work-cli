@@ -39,6 +39,10 @@ pub struct Start {
     pub base: String,
     #[arg(long)]
     pub reuse_branch: bool,
+    /// Checkout path under the root: absent, or an existing empty folder
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,15 +128,51 @@ pub(crate) fn destination(root: &Path, repository: &Path, task: &str) -> io::Res
         .ok_or_else(|| err("repository folder name has no usable characters"))?;
     Ok(root.join(folder).join(task))
 }
-/// Records written before the repository folder was added use `<root>/<task>`.
-pub(crate) fn recorded_destination(
-    root: &Path,
-    repository: &Path,
-    task: &str,
-    recorded: &Path,
-) -> bool {
-    recorded == root.join(task)
-        || destination(root, repository, task).is_ok_and(|current| current == recorded)
+/// A requested destination is recorded as given. Records written before the
+/// repository folder was added use `<root>/<task>`.
+pub(crate) fn recorded_destination(request: &Start, recorded: &Path) -> bool {
+    let (Some(root), Some(repository)) = (&request.root, &request.repository) else {
+        return false;
+    };
+    match &request.destination {
+        Some(requested) => requested == recorded && inside(root, requested),
+        None => {
+            recorded == root.join(&request.task)
+                || destination(root, repository, &request.task)
+                    .is_ok_and(|current| current == recorded)
+        }
+    }
+}
+fn inside(root: &Path, path: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+/// A default destination must be absent. A requested one may also be an empty
+/// real directory: Git refuses to add a worktree in a directory with content.
+/// A requested path inside another checkout or repository is refused, because
+/// removal of the outer checkout would delete it.
+fn vacant(destination: &Path, root: &Path, requested: bool) -> io::Result<()> {
+    let collision = || err("destination collision; never adopting existing directory");
+    match fs::symlink_metadata(destination) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(meta) if requested && meta.file_type().is_dir() => {
+            if fs::read_dir(destination)?.next().is_some() {
+                return Err(err("destination folder is not empty"));
+            }
+        }
+        Ok(_) => return Err(collision()),
+        Err(error) => return Err(error),
+    }
+    if requested {
+        for ancestor in destination.ancestors().skip(1) {
+            if ancestor == root {
+                break;
+            }
+            if fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+                return Err(err("destination inside another checkout or repository"));
+            }
+        }
+    }
+    Ok(())
 }
 /// Git creates a missing repository folder. An existing one must be a real
 /// directory, so a symlink cannot move the checkout outside the root.
@@ -1059,6 +1099,7 @@ mod physical_tests {
                 branch: Some("topic".into()),
                 base: "main".into(),
                 reuse_branch: false,
+                destination: None,
             },
         )
         .unwrap();
@@ -1941,6 +1982,13 @@ fn normalize(config: &Config, mut r: Start) -> io::Result<Start> {
     if policy.warn_bytes < policy.floor_bytes {
         return Err(err("invalid configured disk thresholds"));
     }
+    if let (None, Some(requested)) = (&r.root, &r.destination) {
+        r.root = config
+            .roots
+            .iter()
+            .find(|root| inside(root, requested))
+            .cloned();
+    }
     let repo = r
         .repository
         .as_ref()
@@ -1949,6 +1997,13 @@ fn normalize(config: &Config, mut r: Start) -> io::Result<Start> {
         .root
         .as_ref()
         .ok_or_else(|| err("configure and supply --root"))?;
+    if let Some(requested) = &r.destination {
+        if !inside(root, requested) || crate::config::validate_path(requested, false).is_err() {
+            return Err(err(
+                "--destination must be an absolute canonical path inside the root, with no symbolic link",
+            ));
+        }
+    }
     if !config.repositories.contains(repo) || !config.roots.contains(root) {
         return Err(err("repository/root not allowed by configuration"));
     }
@@ -2241,6 +2296,11 @@ pub(crate) fn start_observed_with_git(
             &lease,
         )?
         .ok_or_else(|| err("matching charge lacks intent; hold"))?;
+        if r.destination.as_ref().is_some_and(|d| *d != a.destination) {
+            return Err(err(
+                "the live checkout of this task is at another destination",
+            ));
+        }
         let required = db(crate::capture_requirement::read(&store.conn, a.checkout))?.is_some();
         if !((state == "active" && a.stage == "ready")
             || (required && state == "partial" && a.stage == "capture_pending"))
@@ -2374,13 +2434,13 @@ fn candidate_observation_with_git(
     if repo.join(".gitmodules").exists() || source.common_git_dir.join("modules").exists() {
         return Err(err("unsupported submodule layout; hold"));
     }
-    let destination = destination(r.root.as_ref().unwrap(), repo, &r.task)?;
+    let root = r.root.as_ref().unwrap();
+    let destination = match &r.destination {
+        Some(requested) => requested.clone(),
+        None => destination(root, repo, &r.task)?,
+    };
     plain_parent(&destination)?;
-    if fs::symlink_metadata(&destination).is_ok() {
-        return Err(err(
-            "destination collision; never adopting existing directory",
-        ));
-    }
+    vacant(&destination, root, r.destination.is_some())?;
     let branch = r.branch.as_ref().unwrap();
     let exists = crate::identity::query_with_git(
         git,
@@ -2525,12 +2585,7 @@ fn create_with_git(
     let source = (|| {
         let normalized = normalize(config, a.request.clone())?;
         if normalized != a.request
-            || !recorded_destination(
-                normalized.root.as_ref().unwrap(),
-                normalized.repository.as_ref().unwrap(),
-                &normalized.task,
-                &a.destination,
-            )
+            || !recorded_destination(&normalized, &a.destination)
             || !matches!(a.base_commit.len(), 40 | 64)
             || !a
                 .base_commit
@@ -2539,9 +2594,11 @@ fn create_with_git(
         {
             return Err(err("unsafe durable creation request"));
         }
-        if fs::symlink_metadata(&a.destination).is_ok() {
-            return Err(err("destination collision"));
-        }
+        vacant(
+            &a.destination,
+            a.request.root.as_ref().unwrap(),
+            a.request.destination.is_some(),
+        )?;
         let repo = a.request.repository.as_ref().unwrap();
         let source = CheckoutIdentity::inspect_with_git(git, repo)?;
         if source.common_git_dir != std::path::Path::new(&charged) {
@@ -2594,9 +2651,11 @@ fn create_with_git(
         }
         recheck_creation_root(&root, a.request.root.as_ref().unwrap())?;
         plain_parent(&a.destination)?;
-        if fs::symlink_metadata(&a.destination).is_ok() {
-            return Err(err("destination collision before Git add"));
-        }
+        vacant(
+            &a.destination,
+            a.request.root.as_ref().unwrap(),
+            a.request.destination.is_some(),
+        )?;
         let repo = a.request.repository.as_ref().unwrap();
         if CheckoutIdentity::inspect_with_git(git, repo)? != source {
             return Err(err("source changed before Git add"));
@@ -2766,18 +2825,34 @@ mod layout_tests {
             destination(root, repo, "t").unwrap(),
             Path::new("/w/My-Project/t")
         );
+        let mut request = Start {
+            operation: Uuid::now_v7(),
+            repository: Some(repo.into()),
+            root: Some(root.into()),
+            actor: None,
+            owner: None,
+            task: "t".into(),
+            branch: None,
+            base: "HEAD".into(),
+            reuse_branch: false,
+            destination: None,
+        };
+        assert!(recorded_destination(&request, Path::new("/w/My-Project/t")));
+        assert!(recorded_destination(&request, Path::new("/w/t")));
+        assert!(!recorded_destination(&request, Path::new("/w/other/t")));
+        request.destination = Some("/w/runs/1/workspace".into());
         assert!(recorded_destination(
-            root,
-            repo,
-            "t",
+            &request,
+            Path::new("/w/runs/1/workspace")
+        ));
+        assert!(!recorded_destination(
+            &request,
             Path::new("/w/My-Project/t")
         ));
-        assert!(recorded_destination(root, repo, "t", Path::new("/w/t")));
+        request.destination = Some("/elsewhere/workspace".into());
         assert!(!recorded_destination(
-            root,
-            repo,
-            "t",
-            Path::new("/w/other/t")
+            &request,
+            Path::new("/elsewhere/workspace")
         ));
     }
 

@@ -24,6 +24,7 @@ fn creation_boundaries_release_global_authority_but_retain_checkout_exclusion() 
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        destination: None,
     };
     let mut visited = Vec::new();
     let mut creation_attempts = 0;
@@ -109,6 +110,7 @@ fn creation_rechecks_filter_policy_and_root_binding_after_creating_intent() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            destination: None,
         };
         let sentinel = f.temp.path().join("filter-executed");
         let mut reached = false;
@@ -168,6 +170,7 @@ fn stale_reserved_creator_cannot_publish_a_second_creating_stage() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        destination: None,
     };
     let mut winner = None;
     let mut intents = 0;
@@ -221,6 +224,7 @@ fn stale_creation_acknowledgment_never_overwrites_newer_context() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            destination: None,
         };
         let mut reached = false;
         let mut retained = String::new();
@@ -309,6 +313,7 @@ fn subprocess_abort_boundaries_retain_exact_path_and_charge() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            destination: None,
         };
         std::fs::write(
             f.temp.path().join("request.json"),
@@ -369,6 +374,7 @@ fn reserved_retry_rejects_replaced_source_authority() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        destination: None,
     };
     std::fs::write(
         f.temp.path().join("request.json"),
@@ -640,6 +646,7 @@ fn readiness_rechecks_marker_after_external_side_effects() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            destination: None,
         };
         let result = start_observed(&config, request, |boundary| {
             if boundary == "marker" {
@@ -725,6 +732,7 @@ fn blocked_git_on_reserved_retry_is_bounded_and_persistently_held() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        destination: None,
     };
     std::fs::write(
         f.temp.path().join("request.json"),
@@ -789,6 +797,7 @@ fn moved_reuse_branch_boundary_is_persistently_held() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: true,
+        destination: None,
     };
     assert!(start_observed(&config, request, |boundary| {
         if boundary == "reserved" {

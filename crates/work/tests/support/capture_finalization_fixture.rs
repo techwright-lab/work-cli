@@ -52,6 +52,7 @@ impl Fixture {
             branch: Some("task".into()),
             base: "main".into(),
             reuse_branch: false,
+            destination: None,
         };
         let allocation = work_cli::allocate::Allocation {
             checkout,
