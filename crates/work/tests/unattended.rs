@@ -152,3 +152,92 @@ fn a_branch_name_that_git_refuses_is_refused_before_a_charge() {
     }
     assert_eq!(f.charged(), 0);
 }
+
+#[test]
+fn a_requested_destination_holds_the_checkout_through_its_life() {
+    let f = Fixture::new();
+    let workspace = f.root.join("runs/1/workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let path = workspace.to_str().unwrap();
+    let checkout = f.start("fixer-1", &["--destination", path]);
+    assert_eq!(checkout, workspace);
+    assert!(workspace.join("tracked.txt").is_file());
+    let status = f.json(&["status", "--json"]);
+    assert_eq!(status["checkouts"][0]["path"], path);
+    assert_eq!(
+        f.json(&[
+            "start",
+            "--actor",
+            "fixer",
+            "--task",
+            "fixer-1",
+            "--base",
+            "main",
+            "--destination",
+            path
+        ])["destination"],
+        path
+    );
+    let other = f.root.join("runs/2/workspace");
+    let stderr = f.refused(&[
+        "start",
+        "--actor",
+        "fixer",
+        "--task",
+        "fixer-1",
+        "--base",
+        "main",
+        "--destination",
+        other.to_str().unwrap(),
+    ]);
+    assert!(stderr.contains("at another destination"), "{stderr}");
+    f.json(&["finish", "fixer-1"]);
+    assert_eq!(
+        f.json(&["remove", "fixer-1", "--confirm-stopped"])["outcome"],
+        "removed"
+    );
+    assert!(!workspace.exists());
+    assert_eq!(f.charged(), 0);
+}
+
+#[test]
+fn an_absent_requested_destination_is_created() {
+    let f = Fixture::new();
+    let workspace = f.root.join("runs/3/workspace");
+    let checkout = f.start("fixer-3", &["--destination", workspace.to_str().unwrap()]);
+    assert_eq!(checkout, workspace);
+    assert!(workspace.join("tracked.txt").is_file());
+}
+
+#[test]
+fn an_unsafe_requested_destination_is_refused_before_a_charge() {
+    let f = Fixture::new();
+    let full = f.root.join("full");
+    fs::create_dir(&full).unwrap();
+    fs::write(full.join("keep.txt"), "keep\n").unwrap();
+    let link = f.root.join("link");
+    std::os::unix::fs::symlink(f.base.join("home"), &link).unwrap();
+    let live = f.start("live", &[]);
+    for (destination, reason) in [
+        (f.base.join("outside"), "inside the root"),
+        (f.root.clone(), "inside the root"),
+        (link.join("workspace"), "no symbolic link"),
+        (full.clone(), "not empty"),
+        (live.join("nested"), "inside another checkout"),
+    ] {
+        let stderr = f.refused(&[
+            "start",
+            "--actor",
+            "fixer",
+            "--task",
+            "t",
+            "--base",
+            "main",
+            "--destination",
+            destination.to_str().unwrap(),
+        ]);
+        assert!(stderr.contains(reason), "{destination:?}: {stderr}");
+    }
+    assert!(full.join("keep.txt").is_file());
+    assert_eq!(f.charged(), 1);
+}

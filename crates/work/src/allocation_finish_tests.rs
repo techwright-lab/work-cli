@@ -39,6 +39,7 @@ fn identity_refresh_transaction_refuses_durable_fence_inserted_after_preflight()
                     branch: Some("topic".into()),
                     base: "main".into(),
                     reuse_branch: false,
+                    destination: None,
                 },
             )
             .unwrap();

@@ -5050,6 +5050,7 @@ mod tests {
                 branch: Some("linked-source-retirement".into()),
                 base: "HEAD".into(),
                 reuse_branch: false,
+                destination: None,
             },
         )
         .unwrap();
