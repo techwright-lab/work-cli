@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
 #[serde(deny_unknown_fields)]
+#[group(skip)]
 pub struct Start {
     #[arg(long, default_value_t = Uuid::now_v7())]
     pub operation: Uuid,

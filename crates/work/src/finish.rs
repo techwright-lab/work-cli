@@ -475,8 +475,15 @@ fn finish_internal(
     };
     let physical = if ordinary_new {
         Some(
-            allocate::observe_checkout_with_git(invocation, &mut store, checkout, &guard)
-                .map_err(|_| StoreError::Invalid)?,
+            allocate::observe_checkout_with_git(invocation, &mut store, checkout, &guard).map_err(
+                |e| {
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        StoreError::Io(e)
+                    } else {
+                        StoreError::Invalid
+                    }
+                },
+            )?,
         )
     } else {
         None

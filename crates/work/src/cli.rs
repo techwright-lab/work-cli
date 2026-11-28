@@ -82,7 +82,12 @@ enum Command {
     /// Guided or headless configuration without initializing Work authority
     Setup(crate::setup::SetupArgs),
     /// Reserve and create a configured checkout; does not launch a writer
-    Start(crate::allocate::Start),
+    Start {
+        #[command(flatten)]
+        request: crate::allocate::Start,
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Preview removal of a finished interactive checkout; branches are retained
     Remove {
         #[arg(value_name = "task-or-checkout-id")]
@@ -93,6 +98,8 @@ enum Command {
         /// Delete changed, untracked and ignored files; the removal record lists them
         #[arg(long)]
         discard: bool,
+        #[command(flatten)]
+        wait: Wait,
     },
     /// Observe checkout content; no deletion permission. Only --record writes provenance
     Inspect {
@@ -144,6 +151,8 @@ enum Command {
         /// How the task ended; each outcome permits removal [default: succeeded]
         #[arg(long, value_enum)]
         outcome: Option<crate::finish::Outcome>,
+        #[command(flatten)]
+        wait: Wait,
     },
     /// Run an explicitly attributed command in a verified allocated checkout
     #[command(hide = true)]
@@ -175,6 +184,64 @@ enum Command {
         #[arg(long)]
         trusted_registry: Option<std::path::PathBuf>,
     },
+}
+
+#[derive(clap::Args)]
+struct Wait {
+    /// Seconds to wait while another work command holds a lock
+    #[arg(long = "wait", value_name = "SECONDS", default_value_t = 60,
+          value_parser = clap::value_parser!(u64).range(0..=3600))]
+    seconds: u64,
+}
+impl Wait {
+    /// Repeats `attempt` while it fails on a lock of another Work command, up
+    /// to the limit. Between attempts this process holds no lock. Each command
+    /// that waits fails on a lock only before it writes, or resumes its own
+    /// recorded operation on the repeat.
+    fn attempt<T, E>(
+        &self,
+        busy: impl Fn(&E) -> bool,
+        mut attempt: impl FnMut() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(self.seconds);
+        let mut pause = std::time::Duration::from_millis(50);
+        let mut told = false;
+        loop {
+            match attempt() {
+                Err(error) if busy(&error) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(error);
+                    }
+                    if !told {
+                        eprintln!(
+                            "waiting up to {} s for another work command to release its lock",
+                            self.seconds
+                        );
+                        told = true;
+                    }
+                    std::thread::sleep(pause.min(deadline - now));
+                    pause = (pause * 2).min(std::time::Duration::from_secs(1));
+                }
+                other => return other,
+            }
+        }
+    }
+    fn refusal(&self) -> String {
+        format!(
+            "{} (waited {} s); run the same command again",
+            crate::inspection::removal::LOCKED,
+            self.seconds
+        )
+    }
+}
+// Only the store and repository locks are waited on. Another command on the
+// same checkout ("operations in flight") still refuses at once.
+fn start_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+}
+fn store_busy(error: &crate::store::StoreError) -> bool {
+    matches!(error, crate::store::StoreError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 #[derive(Subcommand)]
@@ -308,19 +375,29 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
             checkout,
             confirm_stopped,
             discard,
+            wait,
         } => {
-            let result = (|| {
-                let config = Config::load().map_err(|e| e.to_string())?;
-                let id =
-                    crate::interactive::resolve(&config, &checkout).map_err(|e| e.to_string())?;
-                crate::inspection::removal::command(
-                    &invocation,
-                    &config,
-                    id,
-                    confirm_stopped,
-                    discard,
-                )
-            })();
+            let locked = |reason: &String| reason == crate::inspection::removal::LOCKED;
+            let result = wait
+                .attempt(locked, || {
+                    let config = Config::load().map_err(|e| e.to_string())?;
+                    let id = crate::interactive::resolve(&config, &checkout)
+                        .map_err(|e| e.to_string())?;
+                    crate::inspection::removal::command(
+                        &invocation,
+                        &config,
+                        id,
+                        confirm_stopped,
+                        discard,
+                    )
+                })
+                .map_err(|reason| {
+                    if locked(&reason) {
+                        wait.refusal()
+                    } else {
+                        reason
+                    }
+                });
             match result {
                 Ok(report) => println!(
                     "{}",
@@ -396,12 +473,13 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 }
             }
         }
-        Command::Start(mut request) => {
+        Command::Start { request, wait } => {
             eprintln!(
                 "allocation operation: {} (retain for retries)",
                 request.operation
             );
-            let result = (|| {
+            let result = wait.attempt(start_busy, || {
+                let mut request = request.clone();
                 let mut document =
                     crate::config::ConfigDocument::load().map_err(std::io::Error::other)?;
                 let mut config = document.execution().map_err(std::io::Error::other)?;
@@ -432,12 +510,19 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     request.actor = document.default_actor().map_err(std::io::Error::other)?;
                 }
                 crate::allocate::start_with_git(&invocation, &config, request)
-            })();
+            });
             match result {
                 Ok(a) => println!(
                     "{}",
                     serde_json::to_string(&a).expect("allocation serialization")
                 ),
+                Err(e) if start_busy(&e) => {
+                    eprintln!(
+                        "start refused: {}; keep the same --operation UUID",
+                        wait.refusal()
+                    );
+                    std::process::exit(1);
+                }
                 Err(e) => {
                     eprintln!(
                         "start refused: {e}; inspect WORK_CONFIG and held allocations; retry with the same --operation UUID"
@@ -550,18 +635,24 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 std::process::exit(1);
             }
         }
-        Command::Finish { checkout, outcome } => {
-            let result = Config::load()
-                .map_err(|_| crate::store::StoreError::Unsafe)
-                .and_then(|config| {
-                    let id = crate::interactive::resolve_finish(&config, &checkout)?;
-                    crate::finish::finish_with_git(
-                        &invocation,
-                        &config,
-                        id,
-                        outcome.unwrap_or_default(),
-                    )
-                });
+        Command::Finish {
+            checkout,
+            outcome,
+            wait,
+        } => {
+            let result = wait.attempt(store_busy, || {
+                Config::load()
+                    .map_err(|_| crate::store::StoreError::Unsafe)
+                    .and_then(|config| {
+                        let id = crate::interactive::resolve_finish(&config, &checkout)?;
+                        crate::finish::finish_with_git(
+                            &invocation,
+                            &config,
+                            id,
+                            outcome.unwrap_or_default(),
+                        )
+                    })
+            });
             match result {
                 Ok(report) => {
                     println!(
@@ -578,6 +669,13 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     if report.is_held() {
                         std::process::exit(1);
                     }
+                }
+                Err(error) if store_busy(&error) => {
+                    eprintln!(
+                        "finish refused: {}; tree and charge retained",
+                        wait.refusal()
+                    );
+                    std::process::exit(1);
                 }
                 Err(_) => {
                     eprintln!(

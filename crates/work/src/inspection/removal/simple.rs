@@ -458,7 +458,7 @@ pub(crate) fn command(
     invocation
         .configure(config.git_path.clone())
         .map_err(|_| "Git selector changed")?;
-    let mut store = checked(Store::open_existing_registered_mut(
+    let mut store = unlocked(Store::open_existing_registered_mut(
         config
             .trusted_registry
             .as_deref()
@@ -466,12 +466,12 @@ pub(crate) fn command(
         config.store_dir.as_deref().ok_or("missing store")?,
         &config.roots,
     ))?;
-    let guard = checked(crate::checkout_guard::CheckoutGuard::exclusive(
+    let guard = unlocked(crate::checkout_guard::CheckoutGuard::exclusive(
         &store, checkout,
     ))?;
     let allocation = completion(&store, checkout)?;
     let a = &allocation;
-    let mut common = checked(AllocationCommonLock::acquire(
+    let mut common = unlocked_common(AllocationCommonLock::acquire(
         &store,
         &identity(a)?.common_git_dir,
     ))?;

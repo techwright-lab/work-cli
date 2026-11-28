@@ -367,3 +367,43 @@ fn the_first_outcome_stays() {
         "failed"
     );
 }
+
+#[test]
+fn commands_at_the_same_time_wait_for_each_other() {
+    let f = Fixture::new();
+    let tasks = ["p1", "p2", "p3", "p4"];
+    let parallel = |args: &dyn Fn(&str) -> Vec<String>| {
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = tasks
+                .iter()
+                .map(|task| {
+                    let args = args(task);
+                    let f = &f;
+                    scope
+                        .spawn(move || f.work(&args.iter().map(String::as_str).collect::<Vec<_>>()))
+                })
+                .collect();
+            for run in runs {
+                let output = run.join().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+        })
+    };
+    parallel(&|task| {
+        [
+            "start", "--actor", "fixer", "--task", task, "--base", "main",
+        ]
+        .map(String::from)
+        .to_vec()
+    });
+    assert_eq!(f.charged(), 4);
+    for task in tasks {
+        f.json(&["finish", task]);
+    }
+    parallel(&|task| {
+        ["remove", task, "--confirm-stopped"]
+            .map(String::from)
+            .to_vec()
+    });
+    assert_eq!(f.charged(), 0);
+}

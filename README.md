@@ -294,6 +294,13 @@ behavior above.
   outcome, and `remove` accepts each one. A repeated `finish` keeps the first
   outcome and refuses a different one. `remove` before `finish` names the
   command to run.
+- `start`, `finish` and `remove` wait while another Work command holds the
+  store lock or the lock of the same repository, up to `--wait SECONDS`
+  (default 60, at most 3600). The command runs again after a short pause and
+  holds no lock while it waits. When the limit expires, the refusal says
+  `locked by another work command`; run the same command again (for `start`,
+  with the same `--operation`). Another command on the same checkout still
+  refuses at once.
 
 ## Existing installations
 

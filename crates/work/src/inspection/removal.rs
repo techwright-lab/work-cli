@@ -11,6 +11,23 @@ type Result<T> = std::result::Result<T, String>;
 fn checked<T, E: std::fmt::Debug>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| format!("{e:?}"))
 }
+/// The refusal for a store or repository lock of another Work command. The
+/// CLI waits on it: it is returned only before this removal writes anything.
+pub(crate) const LOCKED: &str = "locked by another work command";
+fn unlocked<T>(r: crate::store::Result<T>) -> Result<T> {
+    match r {
+        Err(crate::store::StoreError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(LOCKED.into())
+        }
+        other => checked(other),
+    }
+}
+fn unlocked_common(r: std::io::Result<AllocationCommonLock>) -> Result<AllocationCommonLock> {
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(LOCKED.into()),
+        other => checked(other),
+    }
+}
 // Open decision: the public wording of an uncertain commit. Until it is made a
 // failed COMMIT here prints the SQLite error it always printed.
 fn commit(tx: rusqlite::Transaction<'_>) -> Result<()> {
@@ -404,7 +421,7 @@ pub(crate) fn command(
     invocation
         .configure(config.git_path.clone())
         .map_err(|_| "Git selector changed")?;
-    let mut store = checked(Store::open_existing_registered_mut(
+    let mut store = unlocked(Store::open_existing_registered_mut(
         config
             .trusted_registry
             .as_deref()
@@ -412,12 +429,12 @@ pub(crate) fn command(
         config.store_dir.as_deref().ok_or("missing store")?,
         &config.roots,
     ))?;
-    let guard = checked(crate::checkout_guard::CheckoutGuard::exclusive(
+    let guard = unlocked(crate::checkout_guard::CheckoutGuard::exclusive(
         &store, checkout,
     ))?;
     let allocation = completion(&store, checkout)?;
     let a = &allocation;
-    let mut common = checked(AllocationCommonLock::acquire(
+    let mut common = unlocked_common(AllocationCommonLock::acquire(
         &store,
         &identity(a)?.common_git_dir,
     ))?;
