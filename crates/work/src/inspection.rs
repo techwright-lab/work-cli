@@ -1714,7 +1714,7 @@ fn joined(parent: &[u8], name: &[u8]) -> Vec<u8> {
     path.extend(name);
     path
 }
-fn ref_name(name: &[u8]) -> bool {
+pub(crate) fn ref_name(name: &[u8]) -> bool {
     name.starts_with(b"refs/heads/") && valid_ref(name)
 }
 fn valid_ref(name: &[u8]) -> bool {

@@ -269,6 +269,15 @@ charge and you correct it by hand.
 A per-worktree ref that names a tag is preserved through its commit. A
 per-worktree ref that names no commit, for example a tree, refuses the removal.
 
+## Callers with no person present
+
+An automation runs the same commands with stdin from `/dev/null`. These options
+are explicit statements of the caller. Without them, each command keeps the
+behavior above.
+
+- `start --branch NAME` takes each name that Git accepts for a branch, for
+  example `team/fix/123`. Without `--branch`, the task names the branch.
+
 ## Existing installations
 
 Schema-17 state and historical commands remain available. Run a historical

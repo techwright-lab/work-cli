@@ -349,3 +349,7 @@ fn commits_made_off_branch_after_a_refusal_must_be_put_on_a_branch() {
     assert!(!checkout.exists());
     assert_eq!(f.charged(), 0);
 }
+
+// CI on macOS runs named test targets only. On Linux this file is its own target.
+#[path = "unattended.rs"]
+mod unattended;
