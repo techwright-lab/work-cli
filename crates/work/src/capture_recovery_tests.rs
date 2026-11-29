@@ -353,6 +353,7 @@ fn begin_replay_missing_requirement_is_only_valid_for_legacy_ready_history() {
             base: "main".into(),
             reuse_branch: false,
             destination: None,
+            refs: vec![],
         },
     )
     .unwrap();

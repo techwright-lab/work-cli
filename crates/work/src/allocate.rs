@@ -44,6 +44,10 @@ pub struct Start {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<PathBuf>,
+    /// Caller reference that Work stores and returns, but does not read (repeatable)
+    #[arg(long = "ref", value_name = "TEXT")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1101,6 +1105,7 @@ mod physical_tests {
                 base: "main".into(),
                 reuse_branch: false,
                 destination: None,
+                refs: vec![],
             },
         )
         .unwrap();
@@ -1975,6 +1980,14 @@ fn acquire_authority(
         purpose,
     })
 }
+const MAX_CALLER_REFS: usize = 16;
+/// A caller reference is short plain text, such as `urn:foreman:run:42`.
+pub(crate) fn caller_ref(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-:/@+=#".contains(&c))
+}
 fn normalize(config: &Config, mut r: Start) -> io::Result<Start> {
     let policy = config
         .allocation
@@ -2033,6 +2046,18 @@ fn normalize(config: &Config, mut r: Start) -> io::Result<Start> {
         return Err(err("unsafe branch/base ref"));
     }
     r.branch = Some(branch);
+    if r.refs.len() > MAX_CALLER_REFS || !r.refs.iter().all(|value| caller_ref(value)) {
+        return Err(err(
+            "--ref must be 1 to 256 characters of A-Z a-z 0-9 and . _ - : / @ + = #, at most 16 times",
+        ));
+    }
+    if r.refs
+        .iter()
+        .enumerate()
+        .any(|(i, v)| r.refs[..i].contains(v))
+    {
+        return Err(err("--ref must not repeat a value"));
+    }
     if r.operation.get_version_num() != 7 || r.operation.get_variant() != uuid::Variant::RFC4122 {
         return Err(err("operation must be UUIDv7"));
     }
@@ -2300,6 +2325,11 @@ pub(crate) fn start_observed_with_git(
         if r.destination.as_ref().is_some_and(|d| *d != a.destination) {
             return Err(err(
                 "the live checkout of this task is at another destination",
+            ));
+        }
+        if !r.refs.is_empty() && r.refs != a.request.refs {
+            return Err(err(
+                "the live checkout of this task has other --ref values; repeat them, or give none",
             ));
         }
         let required = db(crate::capture_requirement::read(&store.conn, a.checkout))?.is_some();
@@ -2837,6 +2867,7 @@ mod layout_tests {
             base: "HEAD".into(),
             reuse_branch: false,
             destination: None,
+            refs: vec![],
         };
         assert!(recorded_destination(&request, Path::new("/w/My-Project/t")));
         assert!(recorded_destination(&request, Path::new("/w/t")));

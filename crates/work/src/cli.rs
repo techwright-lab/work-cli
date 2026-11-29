@@ -161,9 +161,23 @@ enum Command {
     Status {
         #[arg(long)]
         json: bool,
+        /// Show only the checkouts that are not retired
+        #[arg(long)]
+        live: bool,
         /// Historical UUIDv7 metadata only; runtime is NOT INSPECTED
         #[arg(long)]
         run: Option<uuid::Uuid>,
+    },
+    /// Print the store's events after a sequence number, oldest first; reading changes nothing
+    Events {
+        /// Print only events with a greater sequence number
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
+        after: i64,
+        /// Most events to print
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        limit: u64,
+        #[arg(long)]
+        json: bool,
     },
     /// Try fresh full-roster supervised writer handoff; never launch, signal, finish or uncharge
     #[command(hide = true)]
@@ -534,7 +548,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     ) {
                         if let Some(status) = Config::load()
                             .ok()
-                            .and_then(|config| crate::interactive::status(&config).ok())
+                            .and_then(|config| crate::interactive::status(&config, true).ok())
                         {
                             for row in status.checkouts.into_iter().filter(|row| row.charged) {
                                 eprintln!(
@@ -720,7 +734,12 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 }
             }
         }
-        Command::Status { run: None, json } => print_status(json),
+        Command::Status {
+            run: None,
+            json,
+            live,
+        } => print_status(json, live),
+        Command::Events { after, limit, json } => print_events(after, limit, json),
         Command::Status { run: Some(run), .. } => {
             let result = Config::load()
                 .map_err(|_| crate::store::StoreError::Unsafe)
@@ -891,7 +910,46 @@ fn retire(invocation: &crate::git::GitInvocation, command: RetireCommand) {
     }
 }
 
-fn print_status(json: bool) {
+fn print_events(after: i64, limit: u64, json: bool) {
+    let config = Config::load().unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
+    let page = if config.store_dir.is_some() {
+        crate::interactive::events(&config, after, limit as usize)
+    } else {
+        Ok(crate::interactive::Events {
+            schema_version: 1,
+            events: vec![],
+            last: after,
+        })
+    };
+    match page {
+        Ok(page) if json => println!(
+            "{}",
+            serde_json::to_string(&page).expect("events serialization")
+        ),
+        Ok(page) => {
+            for event in &page.events {
+                let text = |key: &str| event.get(key).and_then(|v| v.as_str()).unwrap_or("-");
+                println!(
+                    "{}  {}  {}  {}",
+                    event["sequence"],
+                    text("at"),
+                    text("type"),
+                    text("checkout")
+                );
+            }
+            println!("last: {}", page.last);
+        }
+        Err(error) => {
+            eprintln!("events unavailable: {error}; nothing was changed");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_status(json: bool, live: bool) {
     // Read-only: a missing or present config never creates files.
     let config = Config::load().unwrap_or_else(|err| {
         eprintln!("{err}");
@@ -899,7 +957,7 @@ fn print_status(json: bool) {
     });
     let os = std::env::consts::OS;
     if config.store_dir.is_some() {
-        match crate::interactive::status(&config) {
+        match crate::interactive::status(&config, live) {
             Ok(report) => {
                 if json {
                     println!(
@@ -942,7 +1000,11 @@ fn print_status(json: bool) {
         }
     } else {
         if json {
-            println!("{{\"initialized\":false,\"charged\":0,\"checkouts\":[]}}");
+            println!(
+                "{}",
+                serde_json::to_string(&crate::interactive::Status::empty(&config))
+                    .expect("status serialization")
+            );
             return;
         }
         println!("status: not initialized (no store configured)");

@@ -288,6 +288,11 @@ behavior above.
   `ROOT/REPOSITORY/TASK`. `PATH` is inside a configured root, is absent or an
   empty folder, has no symbolic link, and is not inside another checkout or
   repository. A repeated `start` of a live task must name the same path.
+- `start --ref TEXT` stores a reference of the caller on the checkout, for
+  example `urn:foreman:run:42` or a session ID. Give it up to 16 times. Each
+  value is 1 to 256 characters of `A-Z a-z 0-9 . _ - : / @ + = #`. Work does not
+  read the values; `status --json` returns them in `refs`, in the given order.
+  A repeated `start` of a live task gives the same values, or none.
 - `remove --discard` is the caller's statement that local content can go. The
   preview lists it in `discarded`: changed and staged files (`tracked`),
   `untracked` and `ignored` files, and files of the caller in the checkout's
@@ -308,6 +313,24 @@ behavior above.
   `locked by another work command`; run the same command again (for `start`,
   with the same `--operation`). Another command on the same checkout still
   refuses at once.
+- `status --json` has format version 1 (`schema_version`). A new field keeps
+  the version; a removed or changed field raises it. The top level has
+  `schema_version`, `host` (as `uname -n` gives it), `store` (the store folder,
+  or `null`), `initialized`, `charged` and `checkouts`. Each checkout has
+  `checkout`, `task`, `owner`, `actor`, `operation`, `repository`, `branch`,
+  `base`, `base_commit`, `path`, `created_at`, `finished_at`, `removed_at`,
+  `state`, `task_finished`, `outcome` (after `finish`), `charged`, `reason`,
+  `next_action` and `refs` (when given). The times are UTC, from the events of
+  the checkout; a time is `null` when the event is absent or an older Work
+  wrote it. `removed_at` is the time of an interactive removal. `--live` shows
+  only the checkouts that are not retired.
+- `work events --json [--after N] [--limit COUNT]` prints the store's events
+  after sequence `N`, oldest first, at most `COUNT` (default 100, at most 1000):
+  `{"schema_version":1,"events":[...],"last":N}`. Each event has `sequence`,
+  `at` (the UTC time, for example `2026-11-29T05:21:25.123Z`; `null` for an
+  event that an older Work wrote), `type`, and the fields of its type. Give
+  `last` as the next `--after`. Reading does not acknowledge or delete an
+  event.
 
 ## Existing installations
 

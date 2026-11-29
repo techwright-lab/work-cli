@@ -58,6 +58,7 @@ pub(crate) fn materialized_with_timeout(
             base: "main".into(),
             reuse_branch: false,
             destination: None,
+            refs: vec![],
         },
     )
     .unwrap();

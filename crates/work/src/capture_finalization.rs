@@ -353,7 +353,7 @@ fn event(
     };
     conn.execute(
         "INSERT INTO outbox(version,payload) VALUES(1,?1)",
-        [json(&event)?],
+        [crate::events::payload(&event).map_err(|_| StoreError::Invalid)?],
     )?;
     Ok(())
 }

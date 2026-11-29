@@ -1767,6 +1767,7 @@ fn save_under_lease_is_fenced() {
             base: "HEAD".into(),
             reuse_branch: false,
             destination: None,
+            refs: vec![],
         },
         destination: PathBuf::from("/tmp/work-retirement-fence"),
         base_commit: "0".repeat(40),

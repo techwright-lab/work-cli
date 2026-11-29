@@ -440,3 +440,173 @@ fn a_checkout_of_a_cloned_repository_is_removed() {
     assert!(!checkout.exists());
     assert_eq!(f.charged(), 0);
 }
+
+#[test]
+fn caller_references_are_stored_and_returned_as_given() {
+    let f = Fixture::new();
+    let refs = ["urn:foreman:run:42", "session/0193-abc_d.e+f=g#h@i"];
+    f.start("ref-1", &["--ref", refs[0], "--ref", refs[1]]);
+    f.start("ref-2", &[]);
+    let status = f.json(&["status", "--json"]);
+    let rows = status["checkouts"].as_array().unwrap();
+    let row = |task: &str| rows.iter().find(|r| r["task"] == task).unwrap().clone();
+    assert_eq!(row("ref-1")["refs"], serde_json::json!(refs));
+    assert!(row("ref-2").get("refs").is_none());
+
+    // A repeated start reuses the checkout with the same references or with none.
+    f.start("ref-1", &["--ref", refs[0], "--ref", refs[1]]);
+    f.start("ref-1", &[]);
+    let refused = f.refused(&[
+        "start",
+        "--actor",
+        "fixer",
+        "--task",
+        "ref-1",
+        "--base",
+        "main",
+        "--ref",
+        "urn:other",
+    ]);
+    assert!(refused.contains("has other --ref values"), "{refused}");
+    assert_eq!(f.charged(), 2);
+}
+
+#[test]
+fn a_caller_reference_that_is_not_plain_text_is_refused_before_a_charge() {
+    let f = Fixture::new();
+    let long = "a".repeat(257);
+    for value in ["", "a b", "a\nb", "é", "a;b", long.as_str()] {
+        let refused = f.refused(&[
+            "start", "--actor", "fixer", "--task", "bad-ref", "--base", "main", "--ref", value,
+        ]);
+        assert!(
+            refused.contains("--ref must be 1 to 256 characters"),
+            "{value:?}: {refused}"
+        );
+    }
+    let refused = f.refused(&[
+        "start", "--actor", "fixer", "--task", "bad-ref", "--base", "main", "--ref", "x", "--ref",
+        "x",
+    ]);
+    assert!(
+        refused.contains("--ref must not repeat a value"),
+        "{refused}"
+    );
+    let mut many = vec![
+        "start", "--actor", "fixer", "--task", "bad-ref", "--base", "main",
+    ];
+    for _ in 0..17 {
+        many.extend(["--ref", "x"]);
+    }
+    assert!(f.refused(&many).contains("at most 16 times"));
+    assert_eq!(f.charged(), 0);
+}
+
+#[test]
+fn events_are_a_feed_with_a_time_that_reading_does_not_change() {
+    let f = Fixture::new();
+    let empty = f.json(&["events", "--json"]);
+    assert_eq!(
+        empty,
+        serde_json::json!({"schema_version": 1, "events": [], "last": 0})
+    );
+
+    f.start("feed-1", &[]);
+    f.json(&["finish", "feed-1"]);
+    f.start("feed-2", &[]);
+    let page = f.json(&["events", "--json"]);
+    let events = page["events"].as_array().unwrap();
+    let sequences: Vec<i64> = events
+        .iter()
+        .map(|e| e["sequence"].as_i64().unwrap())
+        .collect();
+    assert!(sequences.windows(2).all(|w| w[0] < w[1]), "{sequences:?}");
+    assert_eq!(page["last"], *sequences.last().unwrap());
+    for event in events {
+        let at = event["at"].as_str().unwrap();
+        assert!(
+            at.len() == 24 && at.ends_with('Z') && at.as_bytes()[10] == b'T',
+            "{at}"
+        );
+    }
+    let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert!(
+        types.contains(&"reserved") && types.contains(&"task_finished"),
+        "{types:?}"
+    );
+
+    // Reading does not acknowledge or delete: the same read gives the same page.
+    assert_eq!(f.json(&["events", "--json"]), page);
+    let last = page["last"].as_i64().unwrap().to_string();
+    let after = f.json(&["events", "--json", "--after", &last]);
+    assert_eq!(after["events"], serde_json::json!([]));
+    assert_eq!(after["last"], page["last"]);
+    let first = sequences[0].to_string();
+    let one = f.json(&["events", "--json", "--after", &first, "--limit", "1"]);
+    assert_eq!(one["events"].as_array().unwrap().len(), 1);
+    assert_eq!(one["events"][0], events[1]);
+    assert_eq!(one["last"], sequences[1]);
+    assert!(f.refused(&["events", "--limit", "0"]).contains("--limit"));
+}
+
+#[test]
+fn status_json_gives_another_program_what_it_needs() {
+    let f = Fixture::new();
+    let empty = f.json(&["status", "--json"]);
+    assert_eq!(empty["schema_version"], 1);
+    assert_eq!(empty["checkouts"], serde_json::json!([]));
+    let host = Command::new("uname").arg("-n").output().unwrap();
+    let host = String::from_utf8(host.stdout).unwrap().trim().to_owned();
+    assert_eq!(empty["host"], host);
+    assert_eq!(empty["store"], f.base.join("store").to_str().unwrap());
+
+    f.start(
+        "st-1",
+        &["--branch", "foreman/fixer/1", "--ref", "urn:foreman:run:1"],
+    );
+    f.json(&["finish", "st-1", "--outcome", "failed"]);
+    f.start("st-2", &[]);
+    let removed = f.json(&["remove", "st-1", "--confirm-stopped"]);
+    assert_eq!(removed["outcome"], "removed");
+
+    let status = f.json(&["status", "--json"]);
+    let rows = status["checkouts"].as_array().unwrap();
+    let row = |task: &str| rows.iter().find(|r| r["task"] == task).unwrap().clone();
+    let first = row("st-1");
+    assert_eq!(first["repository"], f.repo.to_str().unwrap());
+    assert_eq!(first["branch"], "foreman/fixer/1");
+    assert_eq!(first["base"], "main");
+    assert_eq!(first["base_commit"], git(&f.repo, &["rev-parse", "main"]));
+    assert_eq!(first["actor"], "fixer");
+    assert!(uuid_like(first["operation"].as_str().unwrap()));
+    assert_eq!(first["outcome"], "failed");
+    assert_eq!(first["refs"], serde_json::json!(["urn:foreman:run:1"]));
+    assert_eq!(first["state"], "retired");
+    let at = |row: &Value, key: &str| row[key].as_str().unwrap().to_owned();
+    let (created, finished, gone) = (
+        at(&first, "created_at"),
+        at(&first, "finished_at"),
+        at(&first, "removed_at"),
+    );
+    assert!(
+        created <= finished && finished <= gone,
+        "{created} {finished} {gone}"
+    );
+    let second = row("st-2");
+    assert!(second["created_at"].is_string());
+    assert!(second["finished_at"].is_null() && second["removed_at"].is_null());
+
+    let live = f.json(&["status", "--json", "--live"]);
+    let tasks: Vec<&str> = live["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(tasks, ["st-2"]);
+    assert_eq!(live["charged"], 1);
+}
+
+fn uuid_like(value: &str) -> bool {
+    value.len() == 36 && value.bytes().filter(|c| *c == b'-').count() == 4
+}
