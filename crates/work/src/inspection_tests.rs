@@ -273,6 +273,29 @@ fn native_anchor_paths_reject_git_trimming_ambiguity() {
 }
 
 #[test]
+fn only_the_remote_head_of_a_clone_may_be_a_symbolic_ref() {
+    let head = b"refs/remotes/origin/HEAD".as_slice();
+    assert!(remote_head(head, b"refs/remotes/origin/main"));
+    assert!(remote_head(head, b"refs/remotes/origin/release/1"));
+    assert!(remote_head(
+        b"refs/remotes/up/stream/HEAD",
+        b"refs/remotes/up/stream/main"
+    ));
+    for (path, target) in [
+        (head, b"refs/remotes/other/main".as_slice()),
+        (head, b"refs/heads/main"),
+        (head, b"refs/remotes/origin/HEAD"),
+        (head, b"refs/remotes/origin/"),
+        (head, b"refs/remotes/origin/a..b"),
+        (b"refs/heads/main", b"refs/heads/other"),
+        (b"refs/remotes/origin/main", b"refs/remotes/origin/HEAD"),
+        (b"refs/remotes/HEAD", b"refs/remotes/main"),
+    ] {
+        assert!(!remote_head(path, target), "{path:?} -> {target:?}");
+    }
+}
+
+#[test]
 fn git_byte_protocols_reject_ambiguity() {
     let oid = vec![b'1'; 40];
     let mut stage = b"100644 ".to_vec();

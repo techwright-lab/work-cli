@@ -36,17 +36,35 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::make(false)
+    }
+
+    /// The repository is a `git clone` of a URL, as each real repository is.
+    fn cloned() -> Self {
+        Self::make(true)
+    }
+
+    fn make(cloned: bool) -> Self {
         let owned = tempfile::tempdir().unwrap();
         let base = owned.path().canonicalize().unwrap();
         let (repo, root) = (base.join("repo"), base.join("root"));
+        let source = if cloned {
+            base.join("origin")
+        } else {
+            repo.clone()
+        };
         fs::create_dir_all(base.join("home")).unwrap();
-        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&source).unwrap();
         fs::create_dir(&root).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        fs::write(repo.join(".gitignore"), "*.log\nvendor/\n").unwrap();
-        fs::write(repo.join("tracked.txt"), "tracked\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-q", "-m", "initial"]);
+        git(&source, &["init", "-q", "-b", "main"]);
+        fs::write(source.join(".gitignore"), "*.log\nvendor/\n").unwrap();
+        fs::write(source.join("tracked.txt"), "tracked\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "initial"]);
+        if cloned {
+            let url = format!("file://{}", source.display());
+            git(&base, &["clone", "-q", &url, repo.to_str().unwrap()]);
+        }
         fs::write(
             base.join("config.toml"),
             format!(
@@ -405,5 +423,20 @@ fn commands_at_the_same_time_wait_for_each_other() {
             .map(String::from)
             .to_vec()
     });
+    assert_eq!(f.charged(), 0);
+}
+
+#[test]
+fn a_checkout_of_a_cloned_repository_is_removed() {
+    let f = Fixture::cloned();
+    let remote_head = fs::read_to_string(f.repo.join(".git/refs/remotes/origin/HEAD")).unwrap();
+    assert_eq!(remote_head, "ref: refs/remotes/origin/main\n");
+    let checkout = f.start("cloned-1", &["--branch", "foreman/fixer/1"]);
+    f.json(&["finish", "cloned-1"]);
+    let preview = f.json(&["remove", "cloned-1"]);
+    assert_eq!(preview["outcome"], "preview");
+    let removed = f.json(&["remove", "cloned-1", "--confirm-stopped"]);
+    assert_eq!(removed["outcome"], "removed");
+    assert!(!checkout.exists());
     assert_eq!(f.charged(), 0);
 }
