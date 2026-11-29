@@ -221,6 +221,13 @@ branch checked out: detached checkouts and branch changes are unsupported and
 retain their work and charge. `work inspect UUID`
 helps investigate content holds. There is no force flag or recursive fallback.
 
+On Linux, the inspection also reads the repository's Git directory. It accepts
+the symbolic ref `refs/remotes/<remote>/HEAD` that `git clone` writes. It refuses
+other symbolic refs and hard-linked files. `git clone` of a local path hard-links
+the object files, so removal from such a clone holds with `[Hardlink]`. Clone
+with a `file://` URL or `--no-hardlinks`, or run `git repack -a -d` once in the
+repository; the repack removes the hard links.
+
 Removal keeps the branch and preserves HEAD and private reflog commit roots in
 `refs/work-preserved/<checkout-uuid>/<object-id>`. A completed private commit
 message is accepted only when its exact text is present in a preserved commit;

@@ -1842,10 +1842,36 @@ fn collect_refs(
             collect_refs(m, &path, depth + 1, format, b, out)?;
         } else {
             let data = m.required(&path, b)?;
-            out.insert(path, oid(line(&data)?, format)?);
+            let value = line(&data)?;
+            if let Some(target) = value.strip_prefix(b"ref: ") {
+                // `git clone` writes refs/remotes/<remote>/HEAD as a symbolic ref.
+                // It names no object, so it adds nothing to the map.
+                if !remote_head(&path, target) {
+                    return Err(IncompleteReason::UnsupportedGit);
+                }
+                continue;
+            }
+            out.insert(path, oid(value, format)?);
         }
     }
     Ok(())
+}
+/// Accept only the symbolic ref that `git clone` and `git remote set-head` write:
+/// refs/remotes/R/HEAD, which points to another ref of the same remote R.
+fn remote_head(path: &[u8], target: &[u8]) -> bool {
+    let Some(remote) = path
+        .strip_prefix(b"refs/remotes/")
+        .and_then(|p| p.strip_suffix(b"/HEAD"))
+    else {
+        return false;
+    };
+    let mut prefix = b"refs/remotes/".to_vec();
+    prefix.extend(remote);
+    prefix.push(b'/');
+    valid_ref(target)
+        && target.len() > prefix.len()
+        && target.starts_with(&prefix)
+        && target != path
 }
 fn packed_refs(
     bytes: &[u8],
