@@ -344,10 +344,35 @@ fn preview(
     preview
 }
 fn removed(a: &Allocation, record: &Record, branch: Option<BranchResult>) -> Report {
-    let mut removed = report(a.checkout, a.destination.clone(), &record.roots, true);
+    let mut removed = report(a.checkout, a.destination.clone(), preserved(record), true);
     removed.discarded = record.discarded.clone();
     removed.branch = branch;
     removed
+}
+/// With `--no-preserve`: each commit to keep must be on a remote-tracking ref.
+/// The refusal names up to ten that are not.
+pub(super) fn on_remotes(invocation: &Invocation, a: &Allocation, roots: &[String]) -> Result<()> {
+    let common = identity(a)?
+        .common_git_dir
+        .to_str()
+        .ok_or("unsupported common path")?
+        .to_owned();
+    let mut args = vec!["--git-dir", common.as_str(), "rev-list", "--max-count=11"];
+    args.extend(roots.iter().map(String::as_str));
+    args.extend(["--not", "--remotes"]);
+    let output = success(invocation, None, "git rev-list", &args)?;
+    let missing: Vec<&str> = std::str::from_utf8(&output)
+        .map_err(|_| "invalid Git object id")?
+        .split_whitespace()
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--no-preserve refused: commits on no remote-tracking ref: {}{}; push them, or remove without --no-preserve; capacity held",
+        missing.iter().take(10).copied().collect::<Vec<_>>().join(", "),
+        if missing.len() > 10 { ", ..." } else { "" }
+    ))
 }
 const BRANCH_KEPT: &str =
     "the branch tip is a commit that removal did not preserve and no remote-tracking ref holds; the branch stays";
@@ -411,7 +436,7 @@ pub(super) fn delete_branch(
         "--not",
         "--remotes",
     ];
-    args.extend(record.roots.iter().map(String::as_str));
+    args.extend(preserved(record).iter().map(String::as_str));
     if !success(invocation, None, "git rev-list", &args)?.is_empty() {
         return Ok(Some(BranchResult {
             name,
@@ -535,10 +560,14 @@ pub(crate) fn command(
     invocation: &Invocation,
     config: &Config,
     checkout: Uuid,
-    confirmed: bool,
-    discard: bool,
-    delete_branch: bool,
+    options: Options,
 ) -> Result<Report> {
+    let Options {
+        confirmed,
+        discard,
+        delete_branch,
+        no_preserve,
+    } = options;
     invocation
         .configure(config.git_path.clone())
         .map_err(|_| "Git selector changed")?;
@@ -565,14 +594,23 @@ pub(crate) fn command(
         None => {
             let observed = observe(invocation, a, &excludes, discard)?;
             let roots = roots(invocation, a)?;
+            if no_preserve {
+                on_remotes(invocation, a, &roots)?;
+            }
             if !confirmed {
-                return Ok(preview(a, &roots, observed));
+                let shown: &[String] = if no_preserve { &[] } else { &roots };
+                return Ok(preview(a, shown, observed));
             }
             let mut b = Budget::with_git(invocation);
             let mut record = record(&store, a, roots, &mut b)?;
             record.discarded = observed.1;
             record.delete_branch = delete_branch.then(|| a.request.branch.clone()).flatten();
-            preserve_head(invocation, a, &record.roots)?;
+            record.no_preserve = no_preserve;
+            if no_preserve {
+                on_remotes(invocation, a, &record.roots)?;
+            } else {
+                preserve_head(invocation, a, &record.roots)?;
+            }
             checked(common.revalidate(&store))?;
             checked(guard.revalidate(&store))?;
             let operation = Uuid::now_v7();
@@ -623,6 +661,7 @@ pub(crate) fn command(
                         h.record.delete_branch.is_some(),
                         "--delete-branch",
                     ),
+                    (no_preserve, h.record.no_preserve, "--no-preserve"),
                 ] {
                     if given != recorded {
                         return Err(format!(
@@ -634,16 +673,21 @@ pub(crate) fn command(
                 let observed = observe(invocation, a, &excludes, discard)?;
                 on_branches(invocation, a, &h.record.roots)?;
                 if !confirmed {
-                    return Ok(preview(a, &h.record.roots, observed));
+                    return Ok(preview(a, preserved(&h.record), observed));
                 }
                 let roots = h.record.roots.clone();
                 let mut fresh = record(&store, a, roots, &mut Budget::with_git(invocation))?;
                 fresh.discarded = h.record.discarded.clone();
                 fresh.delete_branch = h.record.delete_branch.clone();
+                fresh.no_preserve = h.record.no_preserve;
                 if fresh != h.record {
                     return Err("checkout changed since the interrupted removal; capacity held; correct it by hand".into());
                 }
-                preserve_head(invocation, a, &h.record.roots)?;
+                if h.record.no_preserve {
+                    on_remotes(invocation, a, &h.record.roots)?;
+                } else {
+                    preserve_head(invocation, a, &h.record.roots)?;
+                }
                 (h.operation, h.record)
             }
             _ => {
