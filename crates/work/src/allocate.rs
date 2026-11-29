@@ -40,6 +40,11 @@ pub struct Start {
     pub base: String,
     #[arg(long)]
     pub reuse_branch: bool,
+    /// Set an existing branch to --base, as `git worktree add -B` does. Refuse
+    /// when that drops a commit that neither --base nor a remote-tracking ref holds.
+    #[arg(long, conflicts_with = "reuse_branch")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_branch: bool,
     /// Checkout path under the root: absent, or an existing empty folder
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1104,6 +1109,7 @@ mod physical_tests {
                 branch: Some("topic".into()),
                 base: "main".into(),
                 reuse_branch: false,
+                reset_branch: false,
                 destination: None,
                 refs: vec![],
             },
@@ -1988,6 +1994,43 @@ pub(crate) fn caller_ref(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-:/@+=#".contains(&c))
 }
+
+/// Refuse a reset of `branch` to `base` when the branch holds a commit that
+/// neither `base` nor a remote-tracking ref holds. The refusal names them.
+fn reset_keeps_commits(
+    git: &crate::git::GitInvocation,
+    repo: &std::path::Path,
+    branch: &str,
+    base: &str,
+) -> io::Result<()> {
+    let tip = format!("refs/heads/{branch}");
+    let dropped = crate::identity::query_with_git(
+        git,
+        repo,
+        &[
+            "rev-list",
+            "--max-count=11",
+            &tip,
+            "--not",
+            base,
+            "--remotes",
+        ],
+    )?;
+    let dropped: Vec<&str> = dropped.split_whitespace().collect();
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let shown = dropped
+        .iter()
+        .take(10)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(err(&format!(
+        "--reset-branch would drop commits of {branch} that neither --base nor a remote-tracking ref holds: {shown}{}; push them, or start without --reset-branch",
+        if dropped.len() > 10 { ", ..." } else { "" }
+    )))
+}
 fn normalize(config: &Config, mut r: Start) -> io::Result<Start> {
     let policy = config
         .allocation
@@ -2479,9 +2522,9 @@ fn candidate_observation_with_git(
         &["show-ref", "--verify", &format!("refs/heads/{branch}")],
     )
     .is_ok();
-    if exists != r.reuse_branch {
+    if exists != r.reuse_branch && !r.reset_branch {
         return Err(err(
-            "existing branch requires explicit --reuse-branch; missing branch cannot be reused",
+            "existing branch requires explicit --reuse-branch or --reset-branch; missing branch cannot be reused",
         ));
     }
     let base_commit = crate::identity::query_with_git(
@@ -2490,9 +2533,15 @@ fn candidate_observation_with_git(
         &[
             "rev-parse",
             "--verify",
-            &format!("{}^{{commit}}", if exists { branch } else { &r.base }),
+            &format!(
+                "{}^{{commit}}",
+                if r.reuse_branch { branch } else { &r.base }
+            ),
         ],
     )?;
+    if r.reset_branch && exists {
+        reset_keeps_commits(git, repo, branch, &base_commit)?;
+    }
     let stat = rustix::fs::statvfs(r.root.as_ref().unwrap()).map_err(io::Error::from)?;
     let limits = Limits {
         repository: policy.repository_limit,
@@ -2705,6 +2754,17 @@ fn create_with_git(
         {
             return Err(err("branch moved before Git add"));
         }
+        if a.request.reset_branch {
+            let exists = crate::identity::query_with_git(
+                git,
+                repo,
+                &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+            )
+            .is_ok();
+            if exists {
+                reset_keeps_commits(git, repo, branch, &a.base_commit)?;
+            }
+        }
         let result = if a.request.reuse_branch {
             crate::identity::query_with_git(
                 git,
@@ -2730,7 +2790,7 @@ fn create_with_git(
                     "core.hooksPath=/dev/null",
                     "worktree",
                     "add",
-                    "-b",
+                    if a.request.reset_branch { "-B" } else { "-b" },
                     branch,
                     "--",
                     a.destination
@@ -2866,6 +2926,7 @@ mod layout_tests {
             branch: None,
             base: "HEAD".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };

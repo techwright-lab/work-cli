@@ -661,6 +661,7 @@ fn interrupted_materialization_retains_requirement_when_current_config_is_remove
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };

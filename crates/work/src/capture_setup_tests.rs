@@ -57,6 +57,7 @@ pub(crate) fn materialized_with_timeout(
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         },

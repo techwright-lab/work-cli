@@ -86,6 +86,7 @@ impl ManagedFixture {
                 branch: Some("inspection".into()),
                 base: "HEAD".into(),
                 reuse_branch: false,
+                reset_branch: false,
                 destination: None,
                 refs: vec![],
             },

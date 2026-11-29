@@ -284,6 +284,11 @@ behavior above.
 
 - `start --branch NAME` takes each name that Git accepts for a branch, for
   example `team/fix/123`. Without `--branch`, the task names the branch.
+- `start --reset-branch` sets an existing branch to `--base`, as
+  `git worktree add -B` does, and creates a missing branch. Work first proves
+  that each commit of the old branch tip is in `--base` or in a remote-tracking
+  ref (`refs/remotes/*`). If a commit is in neither, Work refuses and names it.
+  `--reset-branch` and `--reuse-branch` exclude each other.
 - `start --destination PATH` puts the checkout at `PATH` in place of
   `ROOT/REPOSITORY/TASK`. `PATH` is inside a configured root, is absent or an
   empty folder, has no symbolic link, and is not inside another checkout or

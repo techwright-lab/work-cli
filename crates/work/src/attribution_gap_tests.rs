@@ -80,6 +80,7 @@ fn materialized_mode(
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         },

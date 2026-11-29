@@ -610,3 +610,92 @@ fn status_json_gives_another_program_what_it_needs() {
 fn uuid_like(value: &str) -> bool {
     value.len() == 36 && value.bytes().filter(|c| *c == b'-').count() == 4
 }
+
+/// Leave branch `b` at a commit of its own, with the checkout removed.
+fn branch_with_a_commit(f: &Fixture, task: &str, branch: &str) -> String {
+    let checkout = f.start(task, &["--branch", branch]);
+    fs::write(checkout.join("work.txt"), "work\n").unwrap();
+    git(&checkout, &["add", "work.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "work"]);
+    let tip = git(&checkout, &["rev-parse", "HEAD"]);
+    f.json(&["finish", task]);
+    f.json(&["remove", task, "--confirm-stopped"]);
+    tip
+}
+
+#[test]
+fn reset_branch_sets_an_existing_branch_to_the_base() {
+    let f = Fixture::new();
+    let old = branch_with_a_commit(&f, "fix-1", "foreman/fixer/1");
+
+    // The commit is only on the local branch: a reset would drop it.
+    let refused = f.refused(&[
+        "start",
+        "--actor",
+        "fixer",
+        "--task",
+        "fix-1b",
+        "--base",
+        "main",
+        "--branch",
+        "foreman/fixer/1",
+        "--reset-branch",
+    ]);
+    assert!(
+        refused.contains("--reset-branch would drop commits"),
+        "{refused}"
+    );
+    assert!(refused.contains(&old), "{refused}");
+    assert_eq!(f.charged(), 0);
+
+    // A newer pushed tip holds the old one, as for a fixer's second attempt.
+    git(
+        &f.repo,
+        &["update-ref", "refs/remotes/origin/foreman/fixer/1", &old],
+    );
+    git(&f.repo, &["switch", "-q", "--detach", &old]);
+    git(&f.repo, &["commit", "-q", "--allow-empty", "-m", "pushed"]);
+    let pushed = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(&f.repo, &["switch", "-q", "main"]);
+    git(
+        &f.repo,
+        &["update-ref", "refs/remotes/origin/foreman/fixer/1", &pushed],
+    );
+    let started = f.json(&[
+        "start",
+        "--actor",
+        "fixer",
+        "--task",
+        "fix-1b",
+        "--branch",
+        "foreman/fixer/1",
+        "--reset-branch",
+        "--base",
+        "refs/remotes/origin/foreman/fixer/1",
+    ]);
+    let checkout = PathBuf::from(started["destination"].as_str().unwrap());
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(git(&f.repo, &["rev-parse", "foreman/fixer/1"]), pushed);
+}
+
+#[test]
+fn reset_branch_creates_a_missing_branch_and_excludes_reuse_branch() {
+    let f = Fixture::new();
+    let checkout = f.start("fix-2", &["--branch", "foreman/fixer/2", "--reset-branch"]);
+    assert_eq!(
+        git(&checkout, &["rev-parse", "HEAD"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+    let refused = f.refused(&[
+        "start",
+        "--actor",
+        "fixer",
+        "--task",
+        "fix-3",
+        "--base",
+        "main",
+        "--reset-branch",
+        "--reuse-branch",
+    ]);
+    assert!(refused.contains("cannot be used with"), "{refused}");
+}
