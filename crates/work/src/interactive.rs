@@ -202,3 +202,62 @@ pub(crate) fn status(config: &Config) -> Result<Status> {
         checkouts,
     })
 }
+
+/// A page of `work events`: the outbox events after one sequence number.
+#[derive(Serialize)]
+pub(crate) struct Events {
+    pub schema_version: u32,
+    pub events: Vec<serde_json::Map<String, serde_json::Value>>,
+    /// The sequence of the last event here, or the requested one when there is
+    /// none. Give it as the next `--after`.
+    pub last: i64,
+}
+const MAX_EVENT_BYTES: i64 = 1024 * 1024;
+
+/// Read the outbox events after `after`, oldest first. Reading does not
+/// acknowledge or delete an event. Each event has `sequence`, `at` (null when
+/// the event is older than the time field) and the fields of its type.
+pub(crate) fn events(config: &Config, after: i64, limit: usize) -> Result<Events> {
+    let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    let mut page = Events {
+        schema_version: 1,
+        events: Vec::new(),
+        last: after,
+    };
+    if config.store_dir.as_deref().is_some_and(missing)
+        && config.trusted_registry.as_deref().is_some_and(missing)
+    {
+        return Ok(page);
+    }
+    let store = open(config)?;
+    let _phase = store.sql_phase();
+    let mut query = store.conn.prepare(
+        "SELECT sequence,length(CAST(payload AS BLOB)),payload FROM outbox WHERE sequence>?1 ORDER BY sequence LIMIT ?2",
+    )?;
+    let mut rows = query.query(rusqlite::params![after, limit.min(1000) as i64])?;
+    while let Some(row) = rows.next()? {
+        let (sequence, length): (i64, i64) = (row.get(0)?, row.get(1)?);
+        if length > MAX_EVENT_BYTES {
+            return Err(StoreError::Invalid);
+        }
+        let payload: String = row.get(2)?;
+        let serde_json::Value::Object(fields) =
+            serde_json::from_str(&payload).map_err(|_| StoreError::Invalid)?
+        else {
+            return Err(StoreError::Invalid);
+        };
+        if !fields.get("type").is_some_and(serde_json::Value::is_string) {
+            return Err(StoreError::Invalid);
+        }
+        let mut event = serde_json::Map::new();
+        event.insert("sequence".into(), sequence.into());
+        event.insert(
+            "at".into(),
+            fields.get("at").cloned().unwrap_or(serde_json::Value::Null),
+        );
+        event.extend(fields.into_iter().filter(|(key, _)| key != "at"));
+        page.last = sequence;
+        page.events.push(event);
+    }
+    Ok(page)
+}
