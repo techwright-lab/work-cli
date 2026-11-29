@@ -87,6 +87,7 @@ impl ManagedFixture {
                 base: "HEAD".into(),
                 reuse_branch: false,
                 destination: None,
+                refs: vec![],
             },
         )
         .unwrap();

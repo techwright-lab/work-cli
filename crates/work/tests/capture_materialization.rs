@@ -662,6 +662,7 @@ fn interrupted_materialization_retains_requirement_when_current_config_is_remove
             base: "main".into(),
             reuse_branch: false,
             destination: None,
+            refs: vec![],
         };
         let interrupted = std::panic::catch_unwind(|| {
             work_cli::allocate::start_observed(&cfg, req.clone(), |at| {

@@ -40,6 +40,7 @@ fn identity_refresh_transaction_refuses_durable_fence_inserted_after_preflight()
                     base: "main".into(),
                     reuse_branch: false,
                     destination: None,
+                    refs: vec![],
                 },
             )
             .unwrap();

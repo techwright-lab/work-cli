@@ -288,6 +288,11 @@ behavior above.
   `ROOT/REPOSITORY/TASK`. `PATH` is inside a configured root, is absent or an
   empty folder, has no symbolic link, and is not inside another checkout or
   repository. A repeated `start` of a live task must name the same path.
+- `start --ref TEXT` stores a reference of the caller on the checkout, for
+  example `urn:foreman:run:42` or a session ID. Give it up to 16 times. Each
+  value is 1 to 256 characters of `A-Z a-z 0-9 . _ - : / @ + = #`. Work does not
+  read the values; `status --json` returns them in `refs`, in the given order.
+  A repeated `start` of a live task gives the same values, or none.
 - `remove --discard` is the caller's statement that local content can go. The
   preview lists it in `discarded`: changed and staged files (`tracked`),
   `untracked` and `ignored` files, and files of the caller in the checkout's

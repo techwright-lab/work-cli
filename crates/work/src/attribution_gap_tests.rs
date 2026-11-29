@@ -81,6 +81,7 @@ fn materialized_mode(
             base: "main".into(),
             reuse_branch: false,
             destination: None,
+            refs: vec![],
         },
     )
     .unwrap();

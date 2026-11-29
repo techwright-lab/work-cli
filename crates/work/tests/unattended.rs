@@ -440,3 +440,64 @@ fn a_checkout_of_a_cloned_repository_is_removed() {
     assert!(!checkout.exists());
     assert_eq!(f.charged(), 0);
 }
+
+#[test]
+fn caller_references_are_stored_and_returned_as_given() {
+    let f = Fixture::new();
+    let refs = ["urn:foreman:run:42", "session/0193-abc_d.e+f=g#h@i"];
+    f.start("ref-1", &["--ref", refs[0], "--ref", refs[1]]);
+    f.start("ref-2", &[]);
+    let status = f.json(&["status", "--json"]);
+    let rows = status["checkouts"].as_array().unwrap();
+    let row = |task: &str| rows.iter().find(|r| r["task"] == task).unwrap().clone();
+    assert_eq!(row("ref-1")["refs"], serde_json::json!(refs));
+    assert!(row("ref-2").get("refs").is_none());
+
+    // A repeated start reuses the checkout with the same references or with none.
+    f.start("ref-1", &["--ref", refs[0], "--ref", refs[1]]);
+    f.start("ref-1", &[]);
+    let refused = f.refused(&[
+        "start",
+        "--actor",
+        "fixer",
+        "--task",
+        "ref-1",
+        "--base",
+        "main",
+        "--ref",
+        "urn:other",
+    ]);
+    assert!(refused.contains("has other --ref values"), "{refused}");
+    assert_eq!(f.charged(), 2);
+}
+
+#[test]
+fn a_caller_reference_that_is_not_plain_text_is_refused_before_a_charge() {
+    let f = Fixture::new();
+    let long = "a".repeat(257);
+    for value in ["", "a b", "a\nb", "é", "a;b", long.as_str()] {
+        let refused = f.refused(&[
+            "start", "--actor", "fixer", "--task", "bad-ref", "--base", "main", "--ref", value,
+        ]);
+        assert!(
+            refused.contains("--ref must be 1 to 256 characters"),
+            "{value:?}: {refused}"
+        );
+    }
+    let refused = f.refused(&[
+        "start", "--actor", "fixer", "--task", "bad-ref", "--base", "main", "--ref", "x", "--ref",
+        "x",
+    ]);
+    assert!(
+        refused.contains("--ref must not repeat a value"),
+        "{refused}"
+    );
+    let mut many = vec![
+        "start", "--actor", "fixer", "--task", "bad-ref", "--base", "main",
+    ];
+    for _ in 0..17 {
+        many.extend(["--ref", "x"]);
+    }
+    assert!(f.refused(&many).contains("at most 16 times"));
+    assert_eq!(f.charged(), 0);
+}

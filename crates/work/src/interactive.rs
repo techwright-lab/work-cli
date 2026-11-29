@@ -25,6 +25,9 @@ pub(crate) struct Checkout {
     pub charged: bool,
     pub reason: Option<String>,
     pub next_action: &'static str,
+    /// The caller references of `start --ref`, as given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
 }
 pub(crate) fn open(config: &Config) -> Result<Store> {
     Store::open_existing_registered_readonly(
@@ -176,17 +179,21 @@ pub(crate) fn status(config: &Config) -> Result<Status> {
             _ if state == "active" => "work in checkout; then work finish",
             _ => "inspect held allocation",
         };
+        let (path, refs) = allocation
+            .map(|a| (a.destination, a.request.refs))
+            .unwrap_or_default();
         checkouts.push(Checkout {
             checkout,
             task,
             owner,
-            path: allocation.map(|a| a.destination).unwrap_or_default(),
+            path,
             state,
             task_finished,
             outcome,
             charged,
             reason,
             next_action,
+            refs,
         });
     }
     Ok(Status {

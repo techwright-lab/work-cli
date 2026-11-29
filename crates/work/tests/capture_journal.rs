@@ -31,6 +31,7 @@ fn fixture() -> (tempfile::TempDir, work_cli::store::Store, Uuid) {
         base: "main".into(),
         reuse_branch: false,
         destination: None,
+        refs: vec![],
     };
     let allocation = work_cli::allocate::Allocation {
         checkout,
