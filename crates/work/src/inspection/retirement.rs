@@ -3844,7 +3844,10 @@ mod tests {
             let (_, version, payload, acknowledged) = after.last().unwrap();
             assert_eq!(*version, 1);
             assert_eq!(*acknowledged, 0);
-            assert_eq!(*payload, serde_json::to_string(&expected).unwrap());
+            assert_eq!(
+                crate::events::untimed(payload),
+                serde_json::to_string(&expected).unwrap()
+            );
         }
         drop(prepared);
         let store = Store::open_retirement_abort_existing(
@@ -3995,6 +3998,22 @@ mod tests {
 
     // Raw DATA observers only: these neither validate history nor create owners.
     // Every connection/statement ends before the caller attempts initialization EX.
+    /// The outbox rows without the `at` of each event, for exact comparisons.
+    fn untime_outbox(tables: &mut Legacy16RawRows) {
+        for row in tables.get_mut("outbox").into_iter().flatten() {
+            if let Some(payload) = row.get_mut("payload") {
+                *payload = untimed_value(payload);
+            }
+        }
+    }
+    fn untimed_value(value: &rusqlite::types::Value) -> rusqlite::types::Value {
+        match value {
+            rusqlite::types::Value::Text(text) => {
+                rusqlite::types::Value::Text(crate::events::untimed(text))
+            }
+            other => other.clone(),
+        }
+    }
     type Legacy16RawRows = std::collections::BTreeMap<
         String,
         Vec<std::collections::BTreeMap<String, rusqlite::types::Value>>,
@@ -4242,7 +4261,7 @@ mod tests {
             reason: None,
         };
         assert_eq!(
-            before_events.last().unwrap()["payload"],
+            untimed_value(&before_events.last().unwrap()["payload"]),
             Value::Text(serde_json::to_string(&prepared_event).unwrap())
         );
         assert_eq!(before_events.last().unwrap()["version"], Value::Integer(1));
@@ -4342,8 +4361,11 @@ mod tests {
             .find(|row| row["name"] == Value::Text("outbox".into()))
             .unwrap();
         sequence.insert("seq".into(), Value::Integer(last_sequence + 1));
+        let (mut untimed, mut expected) = (after.clone(), expected);
+        untime_outbox(&mut untimed.store.tables);
+        untime_outbox(&mut expected.store.tables);
         assert_eq!(
-            after, expected,
+            untimed, expected,
             "only abort stage/revision/from and one exact event may change"
         );
         let AbortCommit::Historical(retry, count, fence) =
@@ -4749,8 +4771,11 @@ mod tests {
             .find(|row| row["name"] == Value::Text("outbox".into()))
             .unwrap();
         sequence.insert("seq".into(), Value::Integer(last_sequence + 1));
+        let (mut untimed, mut expected) = (held.clone(), expected);
+        untime_outbox(&mut untimed.store.tables);
+        untime_outbox(&mut expected.store.tables);
         assert_eq!(
-            held, expected,
+            untimed, expected,
             "only own prepared1 becomes held2 plus one exact unacknowledged event and sequence delta"
         );
         legacy16_initialization_is_free(&resources);

@@ -2491,7 +2491,7 @@ pub(crate) fn count(conn: &Connection, repo: &str, owner: Option<&str>) -> Resul
     u64::try_from(n).map_err(|_| StoreError::Invalid)
 }
 pub(crate) fn emit(conn: &Connection, event: &Event) -> Result<()> {
-    let payload = serde_json::to_string(event).map_err(|_| StoreError::Invalid)?;
+    let payload = crate::events::payload(event).map_err(|_| StoreError::Invalid)?;
     conn.execute(
         "INSERT INTO outbox(version,payload) VALUES(1,?1)",
         [payload],

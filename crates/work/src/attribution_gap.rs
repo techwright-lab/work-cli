@@ -1262,12 +1262,13 @@ fn begin_in_store_under_guard(
     };
     let bytes = encode(&record)?;
     let fingerprint: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let notice = encode(&crate::events::Event::AttributionGapRecorded {
+    let notice = crate::events::payload(&crate::events::Event::AttributionGapRecorded {
         checkout,
         group: id(&record.group)?,
         run: id(&record.run)?,
         event_id: id(&record.event_id)?,
-    })?;
+    })
+    .map_err(|_| StoreError::Invalid)?;
     #[cfg(test)]
     tests::observe_admission("reinspect", &store.conn);
     if let Some(continuation) = &proof.continuation {

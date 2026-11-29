@@ -440,3 +440,49 @@ fn a_checkout_of_a_cloned_repository_is_removed() {
     assert!(!checkout.exists());
     assert_eq!(f.charged(), 0);
 }
+#[test]
+fn events_are_a_feed_with_a_time_that_reading_does_not_change() {
+    let f = Fixture::new();
+    let empty = f.json(&["events", "--json"]);
+    assert_eq!(
+        empty,
+        serde_json::json!({"schema_version": 1, "events": [], "last": 0})
+    );
+
+    f.start("feed-1", &[]);
+    f.json(&["finish", "feed-1"]);
+    f.start("feed-2", &[]);
+    let page = f.json(&["events", "--json"]);
+    let events = page["events"].as_array().unwrap();
+    let sequences: Vec<i64> = events
+        .iter()
+        .map(|e| e["sequence"].as_i64().unwrap())
+        .collect();
+    assert!(sequences.windows(2).all(|w| w[0] < w[1]), "{sequences:?}");
+    assert_eq!(page["last"], *sequences.last().unwrap());
+    for event in events {
+        let at = event["at"].as_str().unwrap();
+        assert!(
+            at.len() == 24 && at.ends_with('Z') && at.as_bytes()[10] == b'T',
+            "{at}"
+        );
+    }
+    let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert!(
+        types.contains(&"reserved") && types.contains(&"task_finished"),
+        "{types:?}"
+    );
+
+    // Reading does not acknowledge or delete: the same read gives the same page.
+    assert_eq!(f.json(&["events", "--json"]), page);
+    let last = page["last"].as_i64().unwrap().to_string();
+    let after = f.json(&["events", "--json", "--after", &last]);
+    assert_eq!(after["events"], serde_json::json!([]));
+    assert_eq!(after["last"], page["last"]);
+    let first = sequences[0].to_string();
+    let one = f.json(&["events", "--json", "--after", &first, "--limit", "1"]);
+    assert_eq!(one["events"].as_array().unwrap().len(), 1);
+    assert_eq!(one["events"][0], events[1]);
+    assert_eq!(one["last"], sequences[1]);
+    assert!(f.refused(&["events", "--limit", "0"]).contains("--limit"));
+}

@@ -308,6 +308,13 @@ behavior above.
   `locked by another work command`; run the same command again (for `start`,
   with the same `--operation`). Another command on the same checkout still
   refuses at once.
+- `work events --json [--after N] [--limit COUNT]` prints the store's events
+  after sequence `N`, oldest first, at most `COUNT` (default 100, at most 1000):
+  `{"schema_version":1,"events":[...],"last":N}`. Each event has `sequence`,
+  `at` (the UTC time, for example `2026-11-29T05:21:25.123Z`; `null` for an
+  event that an older Work wrote), `type`, and the fields of its type. Give
+  `last` as the next `--after`. Reading does not acknowledge or delete an
+  event.
 
 ## Existing installations
 
