@@ -548,3 +548,65 @@ fn events_are_a_feed_with_a_time_that_reading_does_not_change() {
     assert_eq!(one["last"], sequences[1]);
     assert!(f.refused(&["events", "--limit", "0"]).contains("--limit"));
 }
+
+#[test]
+fn status_json_gives_another_program_what_it_needs() {
+    let f = Fixture::new();
+    let empty = f.json(&["status", "--json"]);
+    assert_eq!(empty["schema_version"], 1);
+    assert_eq!(empty["checkouts"], serde_json::json!([]));
+    let host = Command::new("uname").arg("-n").output().unwrap();
+    let host = String::from_utf8(host.stdout).unwrap().trim().to_owned();
+    assert_eq!(empty["host"], host);
+    assert_eq!(empty["store"], f.base.join("store").to_str().unwrap());
+
+    f.start(
+        "st-1",
+        &["--branch", "foreman/fixer/1", "--ref", "urn:foreman:run:1"],
+    );
+    f.json(&["finish", "st-1", "--outcome", "failed"]);
+    f.start("st-2", &[]);
+    let removed = f.json(&["remove", "st-1", "--confirm-stopped"]);
+    assert_eq!(removed["outcome"], "removed");
+
+    let status = f.json(&["status", "--json"]);
+    let rows = status["checkouts"].as_array().unwrap();
+    let row = |task: &str| rows.iter().find(|r| r["task"] == task).unwrap().clone();
+    let first = row("st-1");
+    assert_eq!(first["repository"], f.repo.to_str().unwrap());
+    assert_eq!(first["branch"], "foreman/fixer/1");
+    assert_eq!(first["base"], "main");
+    assert_eq!(first["base_commit"], git(&f.repo, &["rev-parse", "main"]));
+    assert_eq!(first["actor"], "fixer");
+    assert!(uuid_like(first["operation"].as_str().unwrap()));
+    assert_eq!(first["outcome"], "failed");
+    assert_eq!(first["refs"], serde_json::json!(["urn:foreman:run:1"]));
+    assert_eq!(first["state"], "retired");
+    let at = |row: &Value, key: &str| row[key].as_str().unwrap().to_owned();
+    let (created, finished, gone) = (
+        at(&first, "created_at"),
+        at(&first, "finished_at"),
+        at(&first, "removed_at"),
+    );
+    assert!(
+        created <= finished && finished <= gone,
+        "{created} {finished} {gone}"
+    );
+    let second = row("st-2");
+    assert!(second["created_at"].is_string());
+    assert!(second["finished_at"].is_null() && second["removed_at"].is_null());
+
+    let live = f.json(&["status", "--json", "--live"]);
+    let tasks: Vec<&str> = live["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(tasks, ["st-2"]);
+    assert_eq!(live["charged"], 1);
+}
+
+fn uuid_like(value: &str) -> bool {
+    value.len() == 36 && value.bytes().filter(|c| *c == b'-').count() == 4
+}

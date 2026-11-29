@@ -313,6 +313,17 @@ behavior above.
   `locked by another work command`; run the same command again (for `start`,
   with the same `--operation`). Another command on the same checkout still
   refuses at once.
+- `status --json` has format version 1 (`schema_version`). A new field keeps
+  the version; a removed or changed field raises it. The top level has
+  `schema_version`, `host` (as `uname -n` gives it), `store` (the store folder,
+  or `null`), `initialized`, `charged` and `checkouts`. Each checkout has
+  `checkout`, `task`, `owner`, `actor`, `operation`, `repository`, `branch`,
+  `base`, `base_commit`, `path`, `created_at`, `finished_at`, `removed_at`,
+  `state`, `task_finished`, `outcome` (after `finish`), `charged`, `reason`,
+  `next_action` and `refs` (when given). The times are UTC, from the events of
+  the checkout; a time is `null` when the event is absent or an older Work
+  wrote it. `removed_at` is the time of an interactive removal. `--live` shows
+  only the checkouts that are not retired.
 - `work events --json [--after N] [--limit COUNT]` prints the store's events
   after sequence `N`, oldest first, at most `COUNT` (default 100, at most 1000):
   `{"schema_version":1,"events":[...],"last":N}`. Each event has `sequence`,

@@ -161,6 +161,9 @@ enum Command {
     Status {
         #[arg(long)]
         json: bool,
+        /// Show only the checkouts that are not retired
+        #[arg(long)]
+        live: bool,
         /// Historical UUIDv7 metadata only; runtime is NOT INSPECTED
         #[arg(long)]
         run: Option<uuid::Uuid>,
@@ -545,7 +548,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     ) {
                         if let Some(status) = Config::load()
                             .ok()
-                            .and_then(|config| crate::interactive::status(&config).ok())
+                            .and_then(|config| crate::interactive::status(&config, true).ok())
                         {
                             for row in status.checkouts.into_iter().filter(|row| row.charged) {
                                 eprintln!(
@@ -731,7 +734,11 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 }
             }
         }
-        Command::Status { run: None, json } => print_status(json),
+        Command::Status {
+            run: None,
+            json,
+            live,
+        } => print_status(json, live),
         Command::Events { after, limit, json } => print_events(after, limit, json),
         Command::Status { run: Some(run), .. } => {
             let result = Config::load()
@@ -942,7 +949,7 @@ fn print_events(after: i64, limit: u64, json: bool) {
     }
 }
 
-fn print_status(json: bool) {
+fn print_status(json: bool, live: bool) {
     // Read-only: a missing or present config never creates files.
     let config = Config::load().unwrap_or_else(|err| {
         eprintln!("{err}");
@@ -950,7 +957,7 @@ fn print_status(json: bool) {
     });
     let os = std::env::consts::OS;
     if config.store_dir.is_some() {
-        match crate::interactive::status(&config) {
+        match crate::interactive::status(&config, live) {
             Ok(report) => {
                 if json {
                     println!(
@@ -993,7 +1000,11 @@ fn print_status(json: bool) {
         }
     } else {
         if json {
-            println!("{{\"initialized\":false,\"charged\":0,\"checkouts\":[]}}");
+            println!(
+                "{}",
+                serde_json::to_string(&crate::interactive::Status::empty(&config))
+                    .expect("status serialization")
+            );
             return;
         }
         println!("status: not initialized (no store configured)");
