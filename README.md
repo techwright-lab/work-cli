@@ -331,6 +331,16 @@ behavior above.
   event that an older Work wrote), `type`, and the fields of its type. Give
   `last` as the next `--after`. Reading does not acknowledge or delete an
   event.
+- When `start`, `finish` or `remove` refuses, it exits 1, keeps the text on
+  stderr, and prints one JSON line on stdout: `command`, `outcome`
+  (`refused`), `reason_code`, `reason` (the stderr text), `retry`, `operation`
+  (for `start`), and `checkouts` (the
+  charged checkouts, for `capacity`). `retry` is `true` when the same command
+  can succeed later with no other change. The codes are `locked`, `in_flight`
+  and `changed` (retry), and `not_found`, `unfinished`, `capacity`, `dirty`,
+  `private_git`, `inspection_incomplete`, `outcome_unknown`, `collision`,
+  `invalid_request`, `repository`, `config`, `outcome_conflict` and `held`
+  (any other refusal).
 
 ## Existing installations
 
