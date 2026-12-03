@@ -25,6 +25,10 @@ pub(crate) struct Record {
     /// The branch that the caller asked removal to delete (`--delete-branch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_branch: Option<String>,
+    /// The caller asked for no preserved refs (`--no-preserve`): each commit to
+    /// keep was on a remote-tracking ref.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_preserve: bool,
 }
 /// What `--discard` deleted, by kind. Paths are listed up to a limit; the count
 /// is complete. A wholly untracked or ignored directory is one entry.

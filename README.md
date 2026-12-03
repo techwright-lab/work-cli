@@ -79,6 +79,28 @@ Version admission reads a `git version MAJOR.MINOR.PATCH` line. Vendor text afte
 the three numbers is accepted, for example ` (Apple Git-157)` or `.windows.1`.
 Other output is refused as `UnsupportedGit`. Unsupported repository layouts are
 still refused for each Git version.
+
+### Repository layout
+
+Work accepts a repository only in a layout that it has qualified, and refuses
+each other layout. This is the limit of what was qualified. It is not a known
+hazard of a refused layout.
+
+- The repository is a normal clone. It has a main checkout, and its Git folder
+  is `.git` in that checkout.
+- `HEAD` of the main checkout names a commit. A branch and a detached `HEAD` are
+  both accepted.
+- A bare repository is refused. `setup` says `bare repositories are not
+  supported`, and `start` says `repository not added`. Work identifies a
+  repository by its main checkout, and removal on Linux reads the worktree
+  registrations from the `.git` folder of that checkout. A bare repository has
+  neither.
+
+A caller that keeps one base clone for its worktrees, such as an automation,
+makes a normal clone. Nobody works in its main checkout, so it costs disk space
+only. `git checkout --detach origin/main` in the base clone gives it a `HEAD`
+with no local branch to keep current.
+
 Native packed stores may include validated `.rev` reverse indexes and
 `objects/info/packs`. Standalone commit graphs and split commit-graph chains
 are also admitted within the existing file/read limits, at most 64 layers and
@@ -313,6 +335,11 @@ behavior above.
   The removal record keeps the request, and the report shows `branch` with
   `name`, `deleted` and, when the branch stays, `reason`. Repeat an interrupted
   removal with the same options.
+- `remove --no-preserve` adds no `refs/work-preserved/...` ref. Work first
+  proves that each commit to keep (HEAD and, on Linux, the private reflog
+  commits) is on a remote-tracking ref, at the preview and again before the
+  removal. If a commit is not, Work refuses and names it. The removal record
+  keeps the statement, and `preserved_refs` is empty.
 - `finish --outcome succeeded|failed|abandoned` records how the task ended.
   A plain `finish` records `succeeded`. `finish` and `status --json` show the
   outcome, and `remove` accepts each one. A repeated `finish` keeps the first
@@ -343,6 +370,16 @@ behavior above.
   event that an older Work wrote), `type`, and the fields of its type. Give
   `last` as the next `--after`. Reading does not acknowledge or delete an
   event.
+- When `start`, `finish` or `remove` refuses, it exits 1, keeps the text on
+  stderr, and prints one JSON line on stdout: `command`, `outcome`
+  (`refused`), `reason_code`, `reason` (the stderr text), `retry`, `operation`
+  (for `start`), and `checkouts` (the
+  charged checkouts, for `capacity`). `retry` is `true` when the same command
+  can succeed later with no other change. The codes are `locked`, `in_flight`
+  and `changed` (retry), and `not_found`, `unfinished`, `capacity`, `dirty`,
+  `private_git`, `inspection_incomplete`, `outcome_unknown`, `collision`,
+  `invalid_request`, `repository`, `config`, `outcome_conflict` and `held`
+  (any other refusal).
 
 ## Existing installations
 

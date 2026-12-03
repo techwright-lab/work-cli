@@ -101,6 +101,9 @@ enum Command {
         /// Delete the local branch after removal when a preserved commit or a remote-tracking ref holds its tip
         #[arg(long)]
         delete_branch: bool,
+        /// Add no preserved ref; refuse unless each commit to keep is on a remote-tracking ref
+        #[arg(long)]
+        no_preserve: bool,
         #[command(flatten)]
         wait: Wait,
     },
@@ -254,6 +257,11 @@ impl Wait {
 }
 // Only the store and repository locks are waited on. Another command on the
 // same checkout ("operations in flight") still refuses at once.
+const NOT_FOUND: &str = "no single checkout matches";
+/// The selector is not repeated: a mistyped argument can be a secret.
+fn not_found() -> String {
+    format!("{NOT_FOUND} the given task or ID; see work status")
+}
 fn start_busy(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock
 }
@@ -393,21 +401,28 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
             confirm_stopped,
             discard,
             delete_branch,
+            no_preserve,
             wait,
         } => {
             let locked = |reason: &String| reason == crate::inspection::removal::LOCKED;
             let result = wait
                 .attempt(locked, || {
                     let config = Config::load().map_err(|e| e.to_string())?;
-                    let id = crate::interactive::resolve(&config, &checkout)
-                        .map_err(|e| e.to_string())?;
+                    let id =
+                        crate::interactive::resolve(&config, &checkout).map_err(|e| match e {
+                            crate::store::StoreError::Invalid => not_found(),
+                            e => e.to_string(),
+                        })?;
                     crate::inspection::removal::command(
                         &invocation,
                         &config,
                         id,
-                        confirm_stopped,
-                        discard,
-                        delete_branch,
+                        crate::inspection::removal::Options {
+                            confirmed: confirm_stopped,
+                            discard,
+                            delete_branch,
+                            no_preserve,
+                        },
                     )
                 })
                 .map_err(|reason| {
@@ -422,10 +437,11 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     "{}",
                     serde_json::to_string(&report).expect("removal serialization")
                 ),
-                Err(reason) => {
-                    eprintln!("remove held: {reason}; inspect status; no force or automatic retry");
-                    std::process::exit(1);
-                }
+                Err(reason) => crate::refusal::Refusal::new(
+                    "remove",
+                    format!("remove held: {reason}; inspect status; no force or automatic retry"),
+                )
+                .exit(),
             }
         }
         Command::Capture { command } => {
@@ -535,22 +551,27 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     "{}",
                     serde_json::to_string(&a).expect("allocation serialization")
                 ),
-                Err(e) if start_busy(&e) => {
-                    eprintln!(
-                        "start refused: {}; keep the same --operation UUID",
-                        wait.refusal()
-                    );
-                    std::process::exit(1);
-                }
                 Err(e) => {
-                    eprintln!(
-                        "start refused: {e}; inspect WORK_CONFIG and held allocations; retry with the same --operation UUID"
-                    );
+                    let reason = if start_busy(&e) {
+                        format!(
+                            "start refused: {}; keep the same --operation UUID",
+                            wait.refusal()
+                        )
+                    } else {
+                        format!(
+                            "start refused: {e}; inspect WORK_CONFIG and held allocations; retry with the same --operation UUID"
+                        )
+                    };
+                    let mut refusal = crate::refusal::Refusal {
+                        operation: Some(request.operation),
+                        ..crate::refusal::Refusal::new("start", reason)
+                    };
                     if matches!(
                         e.get_ref()
                             .and_then(|e| e.downcast_ref::<crate::store::StoreError>()),
                         Some(crate::store::StoreError::Capacity)
                     ) {
+                        refusal.reason_code = "capacity";
                         if let Some(status) = Config::load()
                             .ok()
                             .and_then(|config| crate::interactive::status(&config, true).ok())
@@ -564,10 +585,16 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                                     row.path.display(),
                                     row.next_action
                                 );
+                                refusal.checkouts.push(crate::refusal::Charged {
+                                    checkout: row.checkout,
+                                    task: row.task,
+                                    path: row.path,
+                                    next_action: row.next_action,
+                                });
                             }
                         }
                     }
-                    std::process::exit(1);
+                    refusal.exit()
                 }
             }
         }
@@ -663,7 +690,14 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Config::load()
                     .map_err(|_| crate::store::StoreError::Unsafe)
                     .and_then(|config| {
-                        let id = crate::interactive::resolve_finish(&config, &checkout)?;
+                        let id = crate::interactive::resolve_finish(&config, &checkout).map_err(
+                            |e| match e {
+                                crate::store::StoreError::Invalid => {
+                                    crate::store::StoreError::Io(std::io::Error::other(not_found()))
+                                }
+                                e => e,
+                            },
+                        )?;
                         crate::finish::finish_with_git(
                             &invocation,
                             &config,
@@ -674,33 +708,38 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
             });
             match result {
                 Ok(report) => {
+                    if outcome.is_some_and(|outcome| outcome != report.outcome) {
+                        crate::refusal::Refusal::new(
+                                "finish",
+                                format!(
+                                    "finish refused: the task was finished earlier with outcome {}; the record keeps it",
+                                    report.outcome.name()
+                                ),
+                            )
+                        .exit()
+                    }
                     println!(
                         "{}",
                         serde_json::to_string(&report).expect("finish serialization")
                     );
-                    if outcome.is_some_and(|outcome| outcome != report.outcome) {
-                        eprintln!(
-                            "finish refused: the task was finished earlier with outcome {}; the record keeps it",
-                            report.outcome.name()
-                        );
-                        std::process::exit(1);
-                    }
                     if report.is_held() {
                         std::process::exit(1);
                     }
                 }
-                Err(error) if store_busy(&error) => {
-                    eprintln!(
-                        "finish refused: {}; tree and charge retained",
-                        wait.refusal()
-                    );
-                    std::process::exit(1);
-                }
-                Err(_) => {
-                    eprintln!(
-                        "finish refused: invalid existing authority, identity or writer context; tree and charge retained"
-                    );
-                    std::process::exit(1);
+                Err(error) => {
+                    let reason = match &error {
+                        e if store_busy(e) => {
+                            format!("finish refused: {}; tree and charge retained", wait.refusal())
+                        }
+                        crate::store::StoreError::Io(e) if e.to_string().starts_with(NOT_FOUND) => {
+                            format!("finish refused: {e}")
+                        }
+                        crate::store::StoreError::OperationsInFlight => {
+                            "finish refused: checkout operations in flight; tree and charge retained".into()
+                        }
+                        _ => "finish refused: invalid existing authority, identity or writer context; tree and charge retained".into(),
+                    };
+                    crate::refusal::Refusal::new("finish", reason).exit()
                 }
             }
         }
