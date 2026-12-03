@@ -330,6 +330,11 @@ behavior above.
   The removal record keeps the request, and the report shows `branch` with
   `name`, `deleted` and, when the branch stays, `reason`. Repeat an interrupted
   removal with the same options.
+- `remove --no-preserve` adds no `refs/work-preserved/...` ref. Work first
+  proves that each commit to keep (HEAD and, on Linux, the private reflog
+  commits) is on a remote-tracking ref, at the preview and again before the
+  removal. If a commit is not, Work refuses and names it. The removal record
+  keeps the statement, and `preserved_refs` is empty.
 - `finish --outcome succeeded|failed|abandoned` records how the task ended.
   A plain `finish` records `succeeded`. `finish` and `status --json` show the
   outcome, and `remove` accepts each one. A repeated `finish` keeps the first

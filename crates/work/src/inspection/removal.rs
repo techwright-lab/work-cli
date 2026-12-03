@@ -59,6 +59,22 @@ pub(crate) struct BranchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }
+/// What the caller states for one removal.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Options {
+    pub confirmed: bool,
+    pub discard: bool,
+    pub delete_branch: bool,
+    pub no_preserve: bool,
+}
+/// The commits that the record's preserved refs name: none with `--no-preserve`.
+fn preserved(record: &Record) -> &[String] {
+    if record.no_preserve {
+        &[]
+    } else {
+        &record.roots
+    }
+}
 fn references(checkout: Uuid, roots: &[String]) -> Vec<String> {
     roots
         .iter()
@@ -223,6 +239,7 @@ fn record(
         roots,
         discarded: None,
         delete_branch: None,
+        no_preserve: false,
     })
 }
 #[cfg(not(target_os = "macos"))]
@@ -332,7 +349,9 @@ fn absent(a: &crate::allocate::Allocation, record: &Record, b: &mut Budget) -> R
     } else {
         ObjectFormat::Sha256
     };
-    verify_refs(&mut common, &record.roots, a.checkout, format, b)?;
+    if !record.no_preserve {
+        verify_refs(&mut common, &record.roots, a.checkout, format, b)?;
+    }
     let common_path = identity
         .common_git_dir
         .to_str()
@@ -424,12 +443,16 @@ pub(crate) fn command(
     invocation: &crate::git::GitInvocation,
     config: &Config,
     checkout: Uuid,
-    confirmed: bool,
-    discard: bool,
-    delete_branch: bool,
+    options: Options,
 ) -> Result<Report> {
+    let Options {
+        confirmed,
+        discard,
+        delete_branch,
+        no_preserve,
+    } = options;
     if discard {
-        return simple::command(invocation, config, checkout, confirmed, true, delete_branch);
+        return simple::command(invocation, config, checkout, options);
     }
     invocation
         .configure(config.git_path.clone())
@@ -455,14 +478,7 @@ pub(crate) fn command(
         if h.record.discarded.is_some() {
             // A discard removal continues, or is reported, on its own path.
             drop((common, guard, store));
-            return simple::command(
-                invocation,
-                config,
-                checkout,
-                confirmed,
-                discard,
-                delete_branch,
-            );
+            return simple::command(invocation, config, checkout, options);
         }
         if h.phase == "intent" {
             return Err("previous removal outcome unknown; capacity held; manual investigation required (no replay)".into());
@@ -493,16 +509,21 @@ pub(crate) fn command(
         }
         return Ok(Report {
             branch,
-            ..report(checkout, a.destination.clone(), &h.record.roots, true)
+            ..report(checkout, a.destination.clone(), preserved(&h.record), true)
         });
     }
     let (mut first, roots) =
         clean(invocation, &mut store, checkout).map_err(|e| format!("initial collection: {e}"))?;
+    if no_preserve {
+        simple::on_remotes(invocation, a, &roots)?;
+    }
     if !confirmed {
-        return Ok(report(checkout, a.destination.clone(), &roots, false));
+        let shown: &[String] = if no_preserve { &[] } else { &roots };
+        return Ok(report(checkout, a.destination.clone(), shown, false));
     }
     let mut record = record(&store, a, roots.clone(), &mut first.budget)?;
     record.delete_branch = delete_branch.then(|| a.request.branch.clone()).flatten();
+    record.no_preserve = no_preserve;
     checked(
         first
             .physical
@@ -510,7 +531,9 @@ pub(crate) fn command(
             .ok_or("missing physical inputs")?
             .recheck(&mut first.budget),
     )?;
-    preserve(a, &roots, &mut first.budget)?;
+    if !no_preserve {
+        preserve(a, &roots, &mut first.budget)?;
+    }
     // Our create-only refs changed common administration. Start a fresh retained
     // collection; do not waive the earlier collector's change detection.
     let (mut final_capture, final_roots) =
@@ -523,24 +546,28 @@ pub(crate) fn command(
         .as_mut()
         .ok_or("missing final inputs")?;
     let b = &mut final_capture.budget;
-    verify_refs(
-        &mut physical.before.common,
-        &roots,
-        checkout,
-        physical.before.format,
-        b,
-    )?;
+    if !no_preserve {
+        verify_refs(
+            &mut physical.before.common,
+            &roots,
+            checkout,
+            physical.before.format,
+            b,
+        )?;
+    }
     checked(recovery_refs::sync::sync_objects(
         &physical.before.common,
         b,
     ))
     .map_err(|e| format!("object sync: {e}"))?;
-    checked(recovery_refs::sync::sync_refs(
-        &physical.before.common,
-        &references(checkout, &roots),
-        physical.before.common.contains(b"packed-refs"),
-        b,
-    ))?;
+    if !no_preserve {
+        checked(recovery_refs::sync::sync_refs(
+            &physical.before.common,
+            &references(checkout, &roots),
+            physical.before.common.contains(b"packed-refs"),
+            b,
+        ))?;
+    }
     // Validate connectivity and object contents for every root before erasing
     // the only private reflog which may name it.
     let args: Vec<_> = std::iter::once("fsck")
@@ -549,6 +576,9 @@ pub(crate) fn command(
         .collect();
     checked(git_success(Some(&a.destination), &args, b"", b))?;
     checked(physical.recheck(b)).map_err(|e| format!("retained physical recheck: {e}"))?;
+    if no_preserve {
+        simple::on_remotes(invocation, a, &roots)?;
+    }
     checked(common.revalidate(&store))?;
     checked(guard.revalidate(&store))?;
     let operation = Uuid::now_v7();
@@ -607,7 +637,7 @@ pub(crate) fn command(
     )?;
     Ok(Report {
         branch,
-        ..report(checkout, a.destination.clone(), &roots, true)
+        ..report(checkout, a.destination.clone(), preserved(&record), true)
     })
 }
 

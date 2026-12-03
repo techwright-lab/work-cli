@@ -722,3 +722,53 @@ fn delete_branch_removes_the_branch_and_the_preserved_ref_keeps_its_commit() {
     let again = f.json(&["remove", "db-1", "--confirm-stopped"]);
     assert_eq!(again["branch"], removed["branch"]);
 }
+
+#[test]
+fn no_preserve_adds_no_ref_only_when_each_commit_is_on_a_remote_tracking_ref() {
+    let f = Fixture::new();
+    let checkout = f.start("np-1", &["--branch", "foreman/fixer/5"]);
+    fs::write(checkout.join("work.txt"), "work\n").unwrap();
+    git(&checkout, &["add", "work.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "work"]);
+    let tip = git(&checkout, &["rev-parse", "HEAD"]);
+    f.json(&["finish", "np-1"]);
+
+    let refused = f.refused(&["remove", "np-1", "--confirm-stopped", "--no-preserve"]);
+    assert!(
+        refused.contains("commits on no remote-tracking ref"),
+        "{refused}"
+    );
+    assert!(refused.contains(&tip), "{refused}");
+    assert!(checkout.exists());
+    assert_eq!(f.charged(), 1);
+
+    // As after a push: the remote-tracking refs hold the base and the tip.
+    git(&f.repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+    git(
+        &f.repo,
+        &["update-ref", "refs/remotes/origin/foreman/fixer/5", &tip],
+    );
+    let preview = f.json(&["remove", "np-1", "--no-preserve"]);
+    assert_eq!(preview["preserved_refs"], serde_json::json!([]));
+    let removed = f.json(&[
+        "remove",
+        "np-1",
+        "--confirm-stopped",
+        "--no-preserve",
+        "--delete-branch",
+    ]);
+    assert_eq!(removed["outcome"], "removed");
+    assert_eq!(removed["preserved_refs"], serde_json::json!([]));
+    assert_eq!(removed["branch"]["deleted"], true);
+    let preserved = git(
+        &f.repo,
+        &["for-each-ref", "--format=%(refname)", "refs/work-preserved"],
+    );
+    assert_eq!(preserved, "");
+    assert!(!checkout.exists());
+    assert_eq!(f.charged(), 0);
+    assert_eq!(
+        f.json(&["remove", "np-1"])["preserved_refs"],
+        serde_json::json!([])
+    );
+}

@@ -101,6 +101,9 @@ enum Command {
         /// Delete the local branch after removal when a preserved commit or a remote-tracking ref holds its tip
         #[arg(long)]
         delete_branch: bool,
+        /// Add no preserved ref; refuse unless each commit to keep is on a remote-tracking ref
+        #[arg(long)]
+        no_preserve: bool,
         #[command(flatten)]
         wait: Wait,
     },
@@ -398,6 +401,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
             confirm_stopped,
             discard,
             delete_branch,
+            no_preserve,
             wait,
         } => {
             let locked = |reason: &String| reason == crate::inspection::removal::LOCKED;
@@ -413,9 +417,12 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         &invocation,
                         &config,
                         id,
-                        confirm_stopped,
-                        discard,
-                        delete_branch,
+                        crate::inspection::removal::Options {
+                            confirmed: confirm_stopped,
+                            discard,
+                            delete_branch,
+                            no_preserve,
+                        },
                     )
                 })
                 .map_err(|reason| {
