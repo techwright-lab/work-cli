@@ -22,6 +22,9 @@ pub(crate) struct Record {
     /// Local content that the caller said removal can delete (`--discard`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discarded: Option<Discarded>,
+    /// The branch that the caller asked removal to delete (`--delete-branch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_branch: Option<String>,
 }
 /// What `--discard` deleted, by kind. Paths are listed up to a limit; the count
 /// is complete. A wholly untracked or ignored directory is one entry.

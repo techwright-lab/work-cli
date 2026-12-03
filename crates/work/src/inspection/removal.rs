@@ -48,6 +48,16 @@ pub(crate) struct Report {
     pub ignored_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discarded: Option<journal::Discarded>,
+    /// With `--delete-branch`: what became of the branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<BranchResult>,
+}
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct BranchResult {
+    pub name: String,
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 fn references(checkout: Uuid, roots: &[String]) -> Vec<String> {
     roots
@@ -69,6 +79,7 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
         },
         ignored_files: Vec::new(),
         discarded: None,
+        branch: None,
     }
 }
 fn completion(store: &Store, checkout: Uuid) -> Result<crate::allocate::Allocation> {
@@ -211,6 +222,7 @@ fn record(
         private_parent: private_parent.root_dev_ino(),
         roots,
         discarded: None,
+        delete_branch: None,
     })
 }
 #[cfg(not(target_os = "macos"))]
@@ -414,9 +426,10 @@ pub(crate) fn command(
     checkout: Uuid,
     confirmed: bool,
     discard: bool,
+    delete_branch: bool,
 ) -> Result<Report> {
     if discard {
-        return simple::command(invocation, config, checkout, confirmed, true);
+        return simple::command(invocation, config, checkout, confirmed, true, delete_branch);
     }
     invocation
         .configure(config.git_path.clone())
@@ -442,7 +455,14 @@ pub(crate) fn command(
         if h.record.discarded.is_some() {
             // A discard removal continues, or is reported, on its own path.
             drop((common, guard, store));
-            return simple::command(invocation, config, checkout, confirmed, discard);
+            return simple::command(
+                invocation,
+                config,
+                checkout,
+                confirmed,
+                discard,
+                delete_branch,
+            );
         }
         if h.phase == "intent" {
             return Err("previous removal outcome unknown; capacity held; manual investigation required (no replay)".into());
@@ -451,13 +471,15 @@ pub(crate) fn command(
         absent(a, &h.record, &mut b)?;
         checked(common.revalidate(&store))?;
         checked(guard.revalidate(&store))?;
-        if h.phase == "native_succeeded" {
-            if !confirmed {
-                return Err(
-                    "native removal recorded; repeat with --confirm-stopped to reconcile capacity"
-                        .into(),
-                );
-            }
+        let finishing = h.phase == "native_succeeded";
+        if finishing && !confirmed {
+            return Err(
+                "native removal recorded; repeat with --confirm-stopped to reconcile capacity"
+                    .into(),
+            );
+        }
+        let branch = simple::delete_branch(invocation, a, &h.record, finishing)?;
+        if finishing {
             publish(
                 &mut store,
                 &guard,
@@ -469,19 +491,18 @@ pub(crate) fn command(
                 &mut b,
             )?;
         }
-        return Ok(report(
-            checkout,
-            a.destination.clone(),
-            &h.record.roots,
-            true,
-        ));
+        return Ok(Report {
+            branch,
+            ..report(checkout, a.destination.clone(), &h.record.roots, true)
+        });
     }
     let (mut first, roots) =
         clean(invocation, &mut store, checkout).map_err(|e| format!("initial collection: {e}"))?;
     if !confirmed {
         return Ok(report(checkout, a.destination.clone(), &roots, false));
     }
-    let record = record(&store, a, roots.clone(), &mut first.budget)?;
+    let mut record = record(&store, a, roots.clone(), &mut first.budget)?;
+    record.delete_branch = delete_branch.then(|| a.request.branch.clone()).flatten();
     checked(
         first
             .physical
@@ -580,10 +601,14 @@ pub(crate) fn command(
     tests::boundary("after_result")?;
     absent(a, &record, b).map_err(|e| format!("absence check: {e}"))?;
     checked(common.revalidate(&store))?;
+    let branch = simple::delete_branch(invocation, a, &record, true)?;
     publish(
         &mut store, &guard, a, operation, &record, "removed", None, b,
     )?;
-    Ok(report(checkout, a.destination.clone(), &roots, true))
+    Ok(Report {
+        branch,
+        ..report(checkout, a.destination.clone(), &roots, true)
+    })
 }
 
 #[cfg(test)]

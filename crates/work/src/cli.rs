@@ -98,6 +98,9 @@ enum Command {
         /// Delete changed, untracked and ignored files; the removal record lists them
         #[arg(long)]
         discard: bool,
+        /// Delete the local branch after removal when a preserved commit or a remote-tracking ref holds its tip
+        #[arg(long)]
+        delete_branch: bool,
         #[command(flatten)]
         wait: Wait,
     },
@@ -394,6 +397,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
             checkout,
             confirm_stopped,
             discard,
+            delete_branch,
             wait,
         } => {
             let locked = |reason: &String| reason == crate::inspection::removal::LOCKED;
@@ -411,6 +415,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         id,
                         confirm_stopped,
                         discard,
+                        delete_branch,
                     )
                 })
                 .map_err(|reason| {
