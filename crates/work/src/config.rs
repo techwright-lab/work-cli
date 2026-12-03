@@ -118,28 +118,7 @@ impl ConfigDocument {
         })
     }
     pub(crate) fn load_from_path(path: &std::path::Path) -> Result<Self, Error> {
-        use std::{io::Read, os::unix::fs::OpenOptionsExt};
-        let unreadable =
-            || Error::Config("cannot read configuration safely within size limit".into());
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-            )
-            .open(path)
-            .map_err(|_| unreadable())?;
-        let metadata = file.metadata().map_err(|_| unreadable())?;
-        if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
-            return Err(unreadable());
-        }
-        let mut text = String::new();
-        file.take(MAX_CONFIG_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| unreadable())?;
-        if text.len() as u64 > MAX_CONFIG_BYTES {
-            return Err(unreadable());
-        }
-        Self::from_text(&text)
+        Self::from_text(&read_bounded(path)?)
     }
     #[allow(dead_code)]
     pub(crate) fn repositories(&self) -> Result<Vec<PathBuf>, Error> {
@@ -396,28 +375,7 @@ impl Config {
         if !path.exists() && std::env::var_os("WORK_CONFIG").is_none() {
             return Ok(None);
         }
-        use std::{io::Read, os::unix::fs::OpenOptionsExt};
-        let unreadable =
-            || Error::Config("cannot read configuration safely within size limit".into());
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-            )
-            .open(&path)
-            .map_err(|_| unreadable())?;
-        let metadata = file.metadata().map_err(|_| unreadable())?;
-        if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
-            return Err(unreadable());
-        }
-        let mut text = String::new();
-        file.take(MAX_CONFIG_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| unreadable())?;
-        if text.len() as u64 > MAX_CONFIG_BYTES {
-            return Err(unreadable());
-        }
-        Ok(Some(text))
+        read_bounded(&path).map(Some)
     }
 
     pub(crate) fn discover_path() -> Option<PathBuf> {
@@ -770,6 +728,36 @@ pub(crate) fn remote_transport(url: &str) -> Option<&'static str> {
         return None;
     }
     Some("HTTPS")
+}
+
+/// Read one regular configuration file of at most `MAX_CONFIG_BYTES`, with no
+/// symbolic link. A missing file gets its own error, which names the path.
+fn read_bounded(path: &std::path::Path) -> Result<String, Error> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let unreadable = || Error::Config("cannot read configuration safely within size limit".into());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::Config(format!(
+                "configuration file does not exist: {}",
+                path.display()
+            )),
+            _ => unreadable(),
+        })?;
+    let metadata = file.metadata().map_err(|_| unreadable())?;
+    if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
+        return Err(unreadable());
+    }
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| unreadable())?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(unreadable());
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

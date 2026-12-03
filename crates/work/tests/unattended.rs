@@ -611,6 +611,49 @@ fn uuid_like(value: &str) -> bool {
     value.len() == 36 && value.bytes().filter(|c| *c == b'-').count() == 4
 }
 
+#[test]
+fn delete_branch_removes_the_branch_and_the_preserved_ref_keeps_its_commit() {
+    let f = Fixture::new();
+    let checkout = f.start("db-1", &["--branch", "foreman/fixer/9"]);
+    fs::write(checkout.join("work.txt"), "work\n").unwrap();
+    git(&checkout, &["add", "work.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "work"]);
+    let tip = git(&checkout, &["rev-parse", "HEAD"]);
+    f.json(&["finish", "db-1"]);
+
+    let preview = f.json(&["remove", "db-1", "--delete-branch"]);
+    assert_eq!(preview["outcome"], "preview");
+    assert!(preview.get("branch").is_none());
+    git(
+        &f.repo,
+        &["rev-parse", "--verify", "refs/heads/foreman/fixer/9"],
+    );
+
+    let removed = f.json(&["remove", "db-1", "--confirm-stopped", "--delete-branch"]);
+    assert_eq!(removed["outcome"], "removed");
+    assert_eq!(
+        removed["branch"],
+        serde_json::json!({"name": "foreman/fixer/9", "deleted": true})
+    );
+    let branches = git(
+        &f.repo,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    );
+    assert!(!branches.contains("foreman/fixer/9"), "{branches}");
+    let preserved: Vec<String> = removed["preserved_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| git(&f.repo, &["rev-parse", r.as_str().unwrap()]))
+        .collect();
+    assert!(preserved.contains(&tip), "{preserved:?}");
+    assert_eq!(f.charged(), 0);
+
+    // The stored record answers a repeated command.
+    let again = f.json(&["remove", "db-1", "--confirm-stopped"]);
+    assert_eq!(again["branch"], removed["branch"]);
+}
+
 /// Leave branch `b` at a commit of its own, with the checkout removed.
 fn branch_with_a_commit(f: &Fixture, task: &str, branch: &str) -> String {
     let checkout = f.start(task, &["--branch", branch]);

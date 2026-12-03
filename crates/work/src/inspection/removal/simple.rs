@@ -343,10 +343,93 @@ fn preview(
     preview.discarded = discarded;
     preview
 }
-fn removed(a: &Allocation, record: &Record) -> Report {
+fn removed(a: &Allocation, record: &Record, branch: Option<BranchResult>) -> Report {
     let mut removed = report(a.checkout, a.destination.clone(), &record.roots, true);
     removed.discarded = record.discarded.clone();
+    removed.branch = branch;
     removed
+}
+const BRANCH_KEPT: &str =
+    "the branch tip is a commit that removal did not preserve and no remote-tracking ref holds; the branch stays";
+/// With `--delete-branch`, after Git removed the checkout: delete the branch
+/// when removal preserved its tip, or when a preserved commit or a
+/// remote-tracking ref holds the tip. `update-ref -d` names that tip, so a
+/// branch that moves meanwhile stays. With `delete` false, only report.
+pub(super) fn delete_branch(
+    invocation: &Invocation,
+    a: &Allocation,
+    record: &Record,
+    delete: bool,
+) -> Result<Option<BranchResult>> {
+    let Some(name) = record.delete_branch.clone() else {
+        return Ok(None);
+    };
+    let common = identity(a)?
+        .common_git_dir
+        .to_str()
+        .ok_or("unsupported common path")?
+        .to_owned();
+    let reference = format!("refs/heads/{name}");
+    let found = run(
+        invocation,
+        None,
+        "git show-ref",
+        &[
+            "--git-dir",
+            &common,
+            "show-ref",
+            "--verify",
+            "--hash",
+            &reference,
+        ],
+    )?;
+    if !found.status.success() {
+        return Ok(Some(BranchResult {
+            name,
+            deleted: true,
+            reason: None,
+        }));
+    }
+    if !delete {
+        return Ok(Some(BranchResult {
+            name,
+            deleted: false,
+            reason: Some(BRANCH_KEPT),
+        }));
+    }
+    let tip = object_id(
+        std::str::from_utf8(&found.stdout)
+            .map_err(|_| "invalid Git object id")?
+            .trim_end(),
+    )?;
+    let mut args = vec![
+        "--git-dir",
+        common.as_str(),
+        "rev-list",
+        "--max-count=1",
+        tip.as_str(),
+        "--not",
+        "--remotes",
+    ];
+    args.extend(record.roots.iter().map(String::as_str));
+    if !success(invocation, None, "git rev-list", &args)?.is_empty() {
+        return Ok(Some(BranchResult {
+            name,
+            deleted: false,
+            reason: Some(BRANCH_KEPT),
+        }));
+    }
+    success(
+        invocation,
+        None,
+        "git update-ref",
+        &["--git-dir", &common, "update-ref", "-d", &reference, &tip],
+    )?;
+    Ok(Some(BranchResult {
+        name,
+        deleted: true,
+        reason: None,
+    }))
 }
 fn present(a: &Allocation) -> Result<bool> {
     match std::fs::symlink_metadata(&a.destination) {
@@ -454,6 +537,7 @@ pub(crate) fn command(
     checkout: Uuid,
     confirmed: bool,
     discard: bool,
+    delete_branch: bool,
 ) -> Result<Report> {
     invocation
         .configure(config.git_path.clone())
@@ -487,6 +571,7 @@ pub(crate) fn command(
             let mut b = Budget::with_git(invocation);
             let mut record = record(&store, a, roots, &mut b)?;
             record.discarded = observed.1;
+            record.delete_branch = delete_branch.then(|| a.request.branch.clone()).flatten();
             preserve_head(invocation, a, &record.roots)?;
             checked(common.revalidate(&store))?;
             checked(guard.revalidate(&store))?;
@@ -507,26 +592,44 @@ pub(crate) fn command(
                 checked(common.revalidate(&store))?;
                 checked(guard.revalidate(&store))?;
                 let mut b = Budget::with_git(invocation);
-                for phase in ["native_succeeded", "removed"] {
-                    publish(
-                        &mut store,
-                        &guard,
-                        a,
-                        h.operation,
-                        &h.record,
-                        phase,
-                        None,
-                        &mut b,
-                    )?;
-                }
-                return Ok(removed(a, &h.record));
+                publish(
+                    &mut store,
+                    &guard,
+                    a,
+                    h.operation,
+                    &h.record,
+                    "native_succeeded",
+                    None,
+                    &mut b,
+                )?;
+                let branch = self::delete_branch(invocation, a, &h.record, true)?;
+                publish(
+                    &mut store,
+                    &guard,
+                    a,
+                    h.operation,
+                    &h.record,
+                    "removed",
+                    None,
+                    &mut b,
+                )?;
+                return Ok(removed(a, &h.record, branch));
             }
             (true, true) => {
-                if discard != h.record.discarded.is_some() {
-                    return Err(format!(
-                        "the interrupted removal was recorded {} --discard; repeat it with the same options; capacity held",
-                        if discard { "without" } else { "with" }
-                    ));
+                for (given, recorded, option) in [
+                    (discard, h.record.discarded.is_some(), "--discard"),
+                    (
+                        delete_branch,
+                        h.record.delete_branch.is_some(),
+                        "--delete-branch",
+                    ),
+                ] {
+                    if given != recorded {
+                        return Err(format!(
+                            "the interrupted removal was recorded {} {option}; repeat it with the same options; capacity held",
+                            if given { "without" } else { "with" }
+                        ));
+                    }
                 }
                 let observed = observe(invocation, a, &excludes, discard)?;
                 on_branches(invocation, a, &h.record.roots)?;
@@ -536,6 +639,7 @@ pub(crate) fn command(
                 let roots = h.record.roots.clone();
                 let mut fresh = record(&store, a, roots, &mut Budget::with_git(invocation))?;
                 fresh.discarded = h.record.discarded.clone();
+                fresh.delete_branch = h.record.delete_branch.clone();
                 if fresh != h.record {
                     return Err("checkout changed since the interrupted removal; capacity held; correct it by hand".into());
                 }
@@ -551,13 +655,15 @@ pub(crate) fn command(
             checked(common.revalidate(&store))?;
             checked(guard.revalidate(&store))?;
             let mut b = Budget::with_git(invocation);
-            if h.phase == "native_succeeded" {
-                if !confirmed {
-                    return Err(
-                        "native removal recorded; repeat with --confirm-stopped to reconcile capacity"
-                            .into(),
-                    );
-                }
+            let finishing = h.phase == "native_succeeded";
+            if finishing && !confirmed {
+                return Err(
+                    "native removal recorded; repeat with --confirm-stopped to reconcile capacity"
+                        .into(),
+                );
+            }
+            let branch = self::delete_branch(invocation, a, &h.record, finishing)?;
+            if finishing {
                 publish(
                     &mut store,
                     &guard,
@@ -569,7 +675,7 @@ pub(crate) fn command(
                     &mut b,
                 )?;
             }
-            return Ok(removed(a, &h.record));
+            return Ok(removed(a, &h.record, branch));
         }
     };
     #[cfg(test)]
@@ -594,8 +700,9 @@ pub(crate) fn command(
     #[cfg(test)]
     super::tests::boundary("after_result")?;
     checked(common.revalidate(&store))?;
+    let branch = self::delete_branch(invocation, a, &record, true)?;
     publish(
         &mut store, &guard, a, operation, &record, "removed", None, &mut b,
     )?;
-    Ok(removed(a, &record))
+    Ok(removed(a, &record, branch))
 }
