@@ -505,6 +505,8 @@ fn classify_status(output: &Output) -> &'static str {
             "invalid-store"
         } else if text.contains("expected absolute canonical path") {
             "invalid-path"
+        } else if text.contains("configuration file does not exist: ") {
+            "missing"
         } else if text.contains("cannot read configuration safely") {
             "unreadable"
         } else if text.contains("invalid TOML") {
@@ -602,8 +604,15 @@ fn config_selection_honors_explicit_xdg_and_home_precedence() {
     );
     assert_eq!(
         status(&[("WORK_CONFIG", Some(missing_s))]),
-        "unreadable",
+        "missing",
         "explicit missing fails"
+    );
+    let named = run_work_with(&root, &["status"], &[("WORK_CONFIG", Some(missing_s))]);
+    assert!(
+        combined(&named).contains(&format!(
+            "config error: configuration file does not exist: {missing_s}"
+        )),
+        "{named:?}"
     );
     assert_eq!(
         status(&[("WORK_CONFIG", Some("relative.toml"))]),
