@@ -611,6 +611,75 @@ fn uuid_like(value: &str) -> bool {
     value.len() == 36 && value.bytes().filter(|c| *c == b'-').count() == 4
 }
 
+/// A refusal: exit 1, the text on stderr, and one JSON line on stdout.
+#[track_caller]
+fn refusal(f: &Fixture, args: &[&str]) -> Value {
+    let output = f.work(args);
+    assert!(!output.status.success(), "{args:?}: {output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(json["reason"].as_str().unwrap()),
+        "{stderr}"
+    );
+    assert_eq!(json["outcome"], "refused");
+    json
+}
+
+#[test]
+fn each_refusal_prints_json_with_a_reason_code() {
+    let f = Fixture::new();
+    let checkout = f.start("r-1", &[]);
+
+    let unfinished = refusal(&f, &["remove", "r-1"]);
+    assert_eq!(unfinished["command"], "remove");
+    assert_eq!(unfinished["reason_code"], "unfinished");
+    assert_eq!(unfinished["retry"], false);
+    assert!(unfinished.get("selector").is_none());
+
+    let unknown = refusal(&f, &["remove", "no-such-task"]);
+    assert_eq!(unknown["reason_code"], "not_found");
+    assert!(!unknown.to_string().contains("no-such-task"), "{unknown}");
+    let unknown = refusal(&f, &["finish", "no-such-task"]);
+    assert_eq!(
+        (unknown["command"].as_str(), unknown["reason_code"].as_str()),
+        (Some("finish"), Some("not_found"))
+    );
+
+    let operation = "01937a00-0000-7000-8000-000000000001";
+    let invalid = refusal(
+        &f,
+        &[
+            "start",
+            "--actor",
+            "fixer",
+            "--task",
+            "r-2",
+            "--base",
+            "main",
+            "--branch",
+            "a..b",
+            "--operation",
+            operation,
+        ],
+    );
+    assert_eq!(invalid["command"], "start");
+    assert_eq!(invalid["reason_code"], "invalid_request");
+    assert_eq!(invalid["operation"], operation);
+
+    f.json(&["finish", "r-1", "--outcome", "failed"]);
+    let conflict = refusal(&f, &["finish", "r-1", "--outcome", "succeeded"]);
+    assert_eq!(conflict["reason_code"], "outcome_conflict");
+
+    fs::write(checkout.join("tracked.txt"), "changed\n").unwrap();
+    let dirty = refusal(&f, &["remove", "r-1"]);
+    assert_eq!(dirty["reason_code"], "dirty");
+    assert_eq!(dirty["retry"], false);
+    assert_eq!(f.charged(), 1);
+}
+
 #[test]
 fn delete_branch_removes_the_branch_and_the_preserved_ref_keeps_its_commit() {
     let f = Fixture::new();

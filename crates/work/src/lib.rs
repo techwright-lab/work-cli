@@ -59,6 +59,7 @@ pub mod participant_cli;
 pub mod participants;
 mod quarantine_journal;
 pub mod recovery;
+mod refusal;
 mod removal_journal;
 mod retirement_journal;
 pub mod run_journal;
