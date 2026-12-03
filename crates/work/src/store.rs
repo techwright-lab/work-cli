@@ -734,6 +734,22 @@ impl InitializationRetention {
     }
 }
 impl ExclusiveInitialization {
+    /// Another first opener may publish its marker between the absence probe
+    /// and our directory scan or lock acquisition. In that case the caller
+    /// must validate the published authority through the existing-store path.
+    fn after_missing_marker(registry: &Path, dir: &Path) -> Result<Option<Self>> {
+        let lock =
+            validate_uninitialized(registry, dir).and_then(|()| Self::acquire(registry, true));
+        match lock {
+            Ok(_) | Err(StoreError::Unsafe)
+                if fs::symlink_metadata(registry.join("initialization.json")).is_ok() =>
+            {
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+
     fn acquire(registry: &Path, create: bool) -> Result<Self> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         require_mutable_authority_backend()?;
@@ -1294,12 +1310,16 @@ impl Store {
         let managed = roots(managed)?;
         // Only a specifically validated need for bootstrap, registration or
         // migration reaches EX. Corrupt established metadata is never retried.
-        let marker_present = match fs::symlink_metadata(registry.join("initialization.json")) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        let bootstrap = match fs::symlink_metadata(registry.join("initialization.json")) {
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ExclusiveInitialization::after_missing_marker(registry, dir)?
+            }
             Err(e) => return Err(e.into()),
         };
-        if marker_present {
+        let initialization = if let Some(lock) = bootstrap {
+            lock
+        } else {
             match existing_authority_for_open(registry, dir, &managed, true, true) {
                 Ok((schema, conn, budget, _, authority)) => {
                     return Ok(Self {
@@ -1311,14 +1331,13 @@ impl Store {
                         role: SchemaRole::Current17,
                     })
                 }
-                Err(StoreError::UpgradeRequired) => {}
+                // Preliminary connections/owners have ended. EX never upgrades SH.
+                Err(StoreError::UpgradeRequired) => {
+                    ExclusiveInitialization::acquire(registry, false)?
+                }
                 Err(error) => return Err(error),
             }
-        } else {
-            validate_uninitialized(registry, dir)?;
-        }
-        // Preliminary connections/owners have ended. EX never upgrades SH.
-        let initialization = ExclusiveInitialization::acquire(registry, !marker_present)?;
+        };
         let managed = roots(&managed)?;
         let registry = registry.to_path_buf();
         initialization_boundary("registry_dir");
@@ -2812,6 +2831,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn first_opener_recognizes_a_marker_published_after_its_absence_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let registry = base.join("registry");
+        let dir = base.join("store");
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let roots = std::slice::from_ref(&root);
+
+        assert_eq!(
+            std::fs::symlink_metadata(registry.join("initialization.json"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let first = super::Store::open_registered(&registry, &dir, roots).unwrap();
+        assert!(
+            super::ExclusiveInitialization::after_missing_marker(&registry, &dir)
+                .unwrap()
+                .is_none()
+        );
+        let second = super::Store::open_registered(&registry, &dir, roots).unwrap();
+        assert_eq!(first.authority.database_id, second.authority.database_id);
     }
 
     #[test]
