@@ -5075,6 +5075,7 @@ mod tests {
                 branch: Some("linked-source-retirement".into()),
                 base: "HEAD".into(),
                 reuse_branch: false,
+                reset_branch: false,
                 destination: None,
                 refs: vec![],
             },

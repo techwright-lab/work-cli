@@ -24,6 +24,7 @@ fn creation_boundaries_release_global_authority_but_retain_checkout_exclusion() 
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        reset_branch: false,
         destination: None,
         refs: vec![],
     };
@@ -111,6 +112,7 @@ fn creation_rechecks_filter_policy_and_root_binding_after_creating_intent() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };
@@ -172,6 +174,7 @@ fn stale_reserved_creator_cannot_publish_a_second_creating_stage() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        reset_branch: false,
         destination: None,
         refs: vec![],
     };
@@ -227,6 +230,7 @@ fn stale_creation_acknowledgment_never_overwrites_newer_context() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };
@@ -317,6 +321,7 @@ fn subprocess_abort_boundaries_retain_exact_path_and_charge() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };
@@ -379,6 +384,7 @@ fn reserved_retry_rejects_replaced_source_authority() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        reset_branch: false,
         destination: None,
         refs: vec![],
     };
@@ -652,6 +658,7 @@ fn readiness_rechecks_marker_after_external_side_effects() {
             branch: Some("topic".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };
@@ -739,6 +746,7 @@ fn blocked_git_on_reserved_retry_is_bounded_and_persistently_held() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: false,
+        reset_branch: false,
         destination: None,
         refs: vec![],
     };
@@ -805,6 +813,7 @@ fn moved_reuse_branch_boundary_is_persistently_held() {
         branch: Some("topic".into()),
         base: "main".into(),
         reuse_branch: true,
+        reset_branch: false,
         destination: None,
         refs: vec![],
     };

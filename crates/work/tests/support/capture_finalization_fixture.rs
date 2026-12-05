@@ -52,6 +52,7 @@ impl Fixture {
             branch: Some("task".into()),
             base: "main".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         };

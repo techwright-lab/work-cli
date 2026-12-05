@@ -1766,6 +1766,7 @@ fn save_under_lease_is_fenced() {
             branch: None,
             base: "HEAD".into(),
             reuse_branch: false,
+            reset_branch: false,
             destination: None,
             refs: vec![],
         },
