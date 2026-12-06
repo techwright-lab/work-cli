@@ -874,7 +874,10 @@ fn a_slow_git_worktree_add_still_starts() {
         "created" => add = intent.map(|at| at.elapsed()),
         _ => {}
     });
-    release.unwrap().join().unwrap();
+    let Some(release) = release else {
+        panic!("the start ended before the Git add: {:?}", result.err());
+    };
+    release.join().unwrap();
     let allocation = result.unwrap();
     assert!(add.unwrap() >= std::time::Duration::from_secs(3), "{add:?}");
     assert_eq!(allocation.stage, "ready");
