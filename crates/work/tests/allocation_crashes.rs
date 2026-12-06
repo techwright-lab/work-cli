@@ -835,6 +835,53 @@ fn moved_reuse_branch_boundary_is_persistently_held() {
     assert_eq!(f.store().charged(&f.repo, None).unwrap(), 1);
 }
 
+// A slow `git worktree add` is a slow write of the tree, not a held allocation.
+// Git waits up to 10 s for the branch lock, which is let go 3 s after the intent:
+// past the 2 s limit of an identity check.
+#[test]
+fn a_slow_git_worktree_add_still_starts() {
+    let f = Fixture::new();
+    git(&f.repo, &["config", "core.filesRefLockTimeout", "10000"]);
+    let config =
+        Config::from_text(&std::fs::read_to_string(f.temp.path().join("config.toml")).unwrap())
+            .unwrap();
+    let request = Start {
+        operation: Uuid::now_v7(),
+        repository: Some(f.repo.clone()),
+        root: Some(f.root.clone()),
+        actor: Some("alice".into()),
+        owner: None,
+        task: "task".into(),
+        branch: Some("topic".into()),
+        base: "main".into(),
+        reuse_branch: false,
+        reset_branch: false,
+        destination: None,
+        refs: vec![],
+    };
+    let lock = f.repo.join(".git/refs/heads/topic.lock");
+    let (mut intent, mut add, mut release) = (None, None, None);
+    let result = start_observed(&config, request, |at| match at {
+        "intent" => {
+            std::fs::write(&lock, b"").unwrap();
+            intent = Some(std::time::Instant::now());
+            let lock = lock.clone();
+            release = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::fs::remove_file(lock).unwrap();
+            }));
+        }
+        "created" => add = intent.map(|at| at.elapsed()),
+        _ => {}
+    });
+    release.unwrap().join().unwrap();
+    let allocation = result.unwrap();
+    assert!(add.unwrap() >= std::time::Duration::from_secs(3), "{add:?}");
+    assert_eq!(allocation.stage, "ready");
+    assert!(f.checkout("task").join(".git").is_file());
+    assert!(!lock.exists());
+}
+
 #[test]
 fn reservations_are_not_writer_ready() {
     let f = Fixture::new();
