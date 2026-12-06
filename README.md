@@ -236,6 +236,23 @@ owner is never silently substituted. `finish` records completion once and retain
 the worktree and its capacity charge. Task selectors must be unambiguous; use the
 reported checkout UUID when necessary.
 
+### Time limits of a start, and a held start
+
+`start` runs `git worktree add`, the Git call that writes the whole tree, with a
+limit of 600 seconds, the limit that removal uses. Each other Git call of a
+start reads metadata and has a limit of 2 seconds. Work also checks the new
+checkout within 30 seconds of the beginning of its creation, so a start whose
+add takes longer than about 30 seconds ends with a held checkout.
+
+When a start fails after it charged the checkout, for example when Git exceeds
+its limit, the checkout is `held`: Work keeps its files, its record and its
+charge, because it does not know what Git did. `status` shows the checkout with
+`state` `held` and its `reason`. `finish` and `remove` refuse it, and so does a
+`start` of the same task, with the same or a new `--operation`. The charge
+counts against `repository_limit` and `owner_limit`, and no command of Work
+ends it. Start the work again under another task name, and report the held
+checkout to the operator.
+
 Removal supports finished, ordinary interactive checkouts. It refuses dirty,
 untracked, or ignored files; unfinished tasks; unknown private Git files; and
 historical supervised, adopted, capture, or retirement state. Keep the allocated
