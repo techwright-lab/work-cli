@@ -247,11 +247,28 @@ add takes longer than about 30 seconds ends with a held checkout.
 When a start fails after it charged the checkout, for example when Git exceeds
 its limit, the checkout is `held`: Work keeps its files, its record and its
 charge, because it does not know what Git did. `status` shows the checkout with
-`state` `held` and its `reason`. `finish` and `remove` refuse it, and so does a
-`start` of the same task, with the same or a new `--operation`. The charge
-counts against `repository_limit` and `owner_limit`, and no command of Work
-ends it. Start the work again under another task name, and report the held
-checkout to the operator.
+`state` `held` and its `reason`. `finish` refuses it, and so does a `start` of
+the same task, with the same or a new `--operation`. The charge counts against
+`repository_limit` and `owner_limit`.
+
+`remove` ends the charge of a held start only when the outcome is known again:
+
+- the history shows that the checkout never became ready, so no caller and no
+  writer had it, and it has no other lifecycle history;
+- its folder and its Git registration are gone. Work deletes nothing of a held
+  start. When the failed start left a folder or a registration (Git may have
+  locked it), inspect it, keep what you need, and remove it yourself, for
+  example with `git worktree remove --force --force PATH`;
+- the operator confirms with `--confirm-stopped` that all agents and editors
+  stopped.
+
+`work remove TASK_OR_ID` previews; `work remove TASK_OR_ID --confirm-stopped`
+retires the checkout with `outcome` `released` and ends its charge. The
+allocation record stays, and the events of the checkout get an
+`allocation_stage` event with `stage` `released`. The branch stays. The task
+can start again. `--discard`, `--delete-branch` and `--no-preserve` do not apply
+to a held start. A held checkout that was ready once keeps its charge: a writer
+can have used it.
 
 Removal supports finished, ordinary interactive checkouts. It refuses dirty,
 untracked, or ignored files; unfinished tasks; unknown private Git files; and
