@@ -353,3 +353,66 @@ fn commits_made_off_branch_after_a_refusal_must_be_put_on_a_branch() {
 // CI on macOS runs named test targets only. On Linux this file is its own target.
 #[path = "unattended.rs"]
 mod unattended;
+
+// A start that fails after it charged its checkout leaves it held. When it
+// never became ready and its folder and Git registration are gone, the
+// operator's confirmation ends the charge; Work deletes nothing of it.
+#[test]
+fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
+    let f = Fixture::new();
+    // Git cannot create the branch while its lock exists, so the add fails.
+    let lock = f.repo.join(".git/refs/heads/held.lock");
+    fs::write(&lock, b"").unwrap();
+    let failed = f.work(&["start", "--task", "held", "--base", "main"]);
+    assert!(!failed.status.success(), "{failed:?}");
+    fs::remove_file(&lock).unwrap();
+    let status = f.json(&["status", "--json"]);
+    assert_eq!(status["charged"], 1);
+    assert_eq!(status["checkouts"][0]["state"], "held");
+    let path = PathBuf::from(status["checkouts"][0]["path"].as_str().unwrap());
+    assert!(!path.exists());
+
+    let preview = f.json(&["remove", "held"]);
+    assert_eq!(preview["outcome"], "preview");
+    assert_eq!(preview["charge_retained"], true);
+    fs::create_dir_all(&path).unwrap();
+    let left = f.work(&["remove", "held", "--confirm-stopped"]);
+    assert!(!left.status.success());
+    assert!(String::from_utf8(left.stderr)
+        .unwrap()
+        .contains("left the folder"));
+    assert!(path.is_dir());
+    assert_eq!(f.charged(), 1);
+    fs::remove_dir(&path).unwrap();
+
+    let released = f.json(&["remove", "held", "--confirm-stopped"]);
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(f.charged(), 0);
+    let checkout = f.start("held");
+    assert!(checkout.join(".git").is_file());
+    assert_eq!(f.charged(), 1);
+}
+
+// A checkout that was ready once can have had a caller or a writer: its hold
+// keeps the charge, also when its folder is gone.
+#[test]
+fn a_held_checkout_that_was_ready_keeps_its_charge() {
+    let f = Fixture::new();
+    let checkout = f.start("ready");
+    fs::remove_dir_all(&checkout).unwrap();
+    assert!(!f
+        .work(&["start", "--task", "ready", "--base", "main"])
+        .status
+        .success());
+    assert_eq!(
+        f.json(&["status", "--json"])["checkouts"][0]["state"],
+        "held"
+    );
+    git(&f.repo, &["worktree", "prune"]);
+    let refused = f.work(&["remove", "ready", "--confirm-stopped"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)
+        .unwrap()
+        .contains("was ready once"));
+    assert_eq!(f.charged(), 1);
+}

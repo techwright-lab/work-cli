@@ -257,3 +257,90 @@ fn detached_checkout_is_explicitly_unsupported_and_retained() {
     assert_eq!(support::git(path, &["rev-parse", "HEAD"]), head);
     assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
 }
+
+// A start that fails after it charged its checkout leaves it held. When it
+// never became ready and its folder and Git registration are gone, the
+// operator's confirmation ends the charge; Work deletes nothing of it.
+#[test]
+fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
+    let f = Fixture::new();
+    f.config(1, false);
+    // Git cannot create the branch while its lock exists, so the add fails.
+    let lock = f.repo.join(".git/refs/heads/held.lock");
+    std::fs::write(&lock, b"").unwrap();
+    let failed = f.start(&uuid::Uuid::now_v7().to_string(), "held", "held", &[]);
+    assert!(!failed.status.success(), "{failed:?}");
+    std::fs::remove_file(&lock).unwrap();
+    let status = json(command(&f, &["status", "--json"]));
+    assert_eq!(status["charged"], 1);
+    assert_eq!(status["checkouts"][0]["state"], "held");
+    let id = status["checkouts"][0]["checkout"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = f.checkout("held");
+    assert!(!path.exists());
+    assert!(!f
+        .start(&uuid::Uuid::now_v7().to_string(), "other", "other", &[])
+        .status
+        .success());
+
+    let preview = json(command(&f, &["remove", "held"]));
+    assert_eq!(preview["outcome"], "preview");
+    assert_eq!(preview["charge_retained"], true);
+    for refused in [&["--discard"][..], &["--delete-branch"], &["--no-preserve"]] {
+        let mut args = vec!["remove", "held", "--confirm-stopped"];
+        args.extend(refused);
+        assert!(!command(&f, &args).status.success(), "{refused:?}");
+    }
+    // A folder that the failed start left is the operator's to dispose of.
+    std::fs::create_dir_all(&path).unwrap();
+    let left = command(&f, &["remove", "held", "--confirm-stopped"]);
+    assert!(!left.status.success());
+    assert!(String::from_utf8(left.stderr)
+        .unwrap()
+        .contains("left the folder"));
+    assert!(path.is_dir());
+    assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
+    std::fs::remove_dir(&path).unwrap();
+
+    let released = json(command(&f, &["remove", "held", "--confirm-stopped"]));
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(released["charge_retained"], false);
+    let status = json(command(&f, &["status", "--json"]));
+    assert_eq!(status["charged"], 0);
+    assert_eq!(status["checkouts"][0]["state"], "retired");
+    let again = json(command(&f, &["remove", &id, "--confirm-stopped"]));
+    assert_eq!(again["outcome"], "released");
+    let events = json(command(&f, &["events", "--json"]));
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["checkout"] == id.as_str() && e["stage"] == "released"));
+    json(f.start(&uuid::Uuid::now_v7().to_string(), "held", "held", &[]));
+    assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
+}
+
+// A checkout that was ready once can have had a caller or a writer: its hold
+// keeps the charge, also when its folder is gone.
+#[test]
+fn a_held_checkout_that_was_ready_keeps_its_charge() {
+    let f = Fixture::new();
+    let ready = json(f.start(&uuid::Uuid::now_v7().to_string(), "ready", "ready", &[]));
+    let path = std::path::PathBuf::from(ready["destination"].as_str().unwrap());
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(!f
+        .start(&uuid::Uuid::now_v7().to_string(), "ready", "ready", &[])
+        .status
+        .success());
+    let status = json(command(&f, &["status", "--json"]));
+    assert_eq!(status["checkouts"][0]["state"], "held");
+    support::git(&f.repo, &["worktree", "prune"]);
+    let refused = command(&f, &["remove", "ready", "--confirm-stopped"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)
+        .unwrap()
+        .contains("was ready once"));
+    assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
+}

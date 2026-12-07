@@ -456,7 +456,7 @@ pub(super) fn delete_branch(
         reason: None,
     }))
 }
-fn present(a: &Allocation) -> Result<bool> {
+pub(super) fn present(a: &Allocation) -> Result<bool> {
     match std::fs::symlink_metadata(&a.destination) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -501,6 +501,14 @@ fn registered(invocation: &Invocation, a: &Allocation) -> Result<bool> {
         .common_git_dir
         .to_str()
         .ok_or("unsupported common path")?;
+    registered_in(invocation, common, &a.destination)
+}
+/// Whether the repository of the common Git directory lists a worktree at `destination`.
+pub(super) fn registered_in(
+    invocation: &Invocation,
+    common: &str,
+    destination: &Path,
+) -> Result<bool> {
     let listing = success(
         invocation,
         None,
@@ -508,7 +516,7 @@ fn registered(invocation: &Invocation, a: &Allocation) -> Result<bool> {
         &["--git-dir", common, "worktree", "list", "--porcelain", "-z"],
     )?;
     let mut target = b"worktree ".to_vec();
-    target.extend(a.destination.as_os_str().as_bytes());
+    target.extend(destination.as_os_str().as_bytes());
     Ok(listing.split(|c| *c == 0).any(|field| field == target))
 }
 fn gone(invocation: &Invocation, a: &Allocation) -> Result<()> {
@@ -582,6 +590,9 @@ pub(crate) fn command(
     let guard = unlocked(crate::checkout_guard::CheckoutGuard::exclusive(
         &store, checkout,
     ))?;
+    if let Some(held) = held_start::held(&store, checkout)? {
+        return held_start::command(invocation, &mut store, &guard, held, options);
+    }
     let allocation = completion(&store, checkout)?;
     let a = &allocation;
     let mut common = unlocked_common(AllocationCommonLock::acquire(
