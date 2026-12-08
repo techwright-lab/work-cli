@@ -112,6 +112,11 @@ fn history(store: &Store, checkout: Uuid) -> Result<Option<journal::History>> {
 #[cfg(not(target_os = "macos"))]
 fn incomplete_inspection(reasons: &[IncompleteReason]) -> String {
     let mut message = format!("inspection incomplete: {reasons:?}");
+    if reasons.contains(&IncompleteReason::InvalidProtocol) {
+        if let Some(detail) = super::take_protocol_detail() {
+            message.push_str(&format!(" at {detail}"));
+        }
+    }
     if reasons.contains(&IncompleteReason::UnsupportedGit) {
         message.push_str("; requires a `git version MAJOR.MINOR.PATCH` line from selected Git and a supported repository layout");
     }
@@ -682,6 +687,30 @@ mod tests {
         assert_eq!(
             incomplete_inspection(&[IncompleteReason::Changed]),
             "inspection incomplete: [Changed]"
+        );
+    }
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn invalid_protocol_hold_names_the_file_and_its_bytes() {
+        // A Git process stopped while it wrote a loose object leaves its
+        // temporary file in the object folder of the common Git folder.
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        let folder = f.repo.join(".git/objects/ab");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("tmp_obj_Ab12Cd"), b"").unwrap();
+        let held = invoke(&f, &["remove", "inspection"], None);
+        assert!(!held.status.success(), "{held:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&held.stderr),
+            "remove held: initial collection: inspection incomplete: [InvalidProtocol] at \
+             \"objects/ab/tmp_obj_Ab12Cd\" (25 bytes): object id \"abtmp_obj_Ab12Cd\" (16 bytes); \
+             inspect status; no force or automatic retry\n"
+        );
+        std::fs::remove_file(folder.join("tmp_obj_Ab12Cd")).unwrap();
+        assert_eq!(
+            json(invoke(&f, &["remove", "inspection"], None))["outcome"],
+            "preview"
         );
     }
     #[test]

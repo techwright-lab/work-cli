@@ -1682,3 +1682,43 @@ mod darwin_directories {
         }
     }
 }
+
+fn protocol_detail() -> Option<String> {
+    PROTOCOL_DETAIL.with_borrow(Clone::clone)
+}
+#[test]
+fn invalid_protocol_names_the_check_and_bounded_bytes() {
+    let object = b"abtmp_obj_\"\\\n\x00";
+    assert_eq!(
+        oid(object, ObjectFormat::Sha1).map_err(|r| protocol_at(Shown(b"objects/ab/x"), r)),
+        Err(IncompleteReason::InvalidProtocol)
+    );
+    assert_eq!(
+        protocol_detail().as_deref(),
+        Some(r#""objects/ab/x" (12 bytes): object id "abtmp_obj_\x22\x5c\x0a\x00" (14 bytes)"#)
+    );
+    assert_eq!(line(b"1234"), Err(IncompleteReason::InvalidProtocol));
+    assert_eq!(
+        protocol_detail().as_deref(),
+        Some(r#"one line "1234" (4 bytes)"#)
+    );
+    let long = [b'a'; 100];
+    assert_eq!(
+        Shown(&long).to_string(),
+        format!("\"{}...\" (100 bytes)", "a".repeat(64))
+    );
+    // Config output can hold a credential: only its length is named.
+    assert_eq!(
+        nul_records(b"remote.origin.url\nhttps://token@host"),
+        Err(IncompleteReason::InvalidProtocol)
+    );
+    let detail = protocol_detail().unwrap();
+    assert!(!detail.contains("token"), "{detail}");
+    assert_eq!(detail, "records of 36 bytes without a final NUL");
+    // Another reason keeps the detail of the last InvalidProtocol unchanged.
+    assert_eq!(
+        protocol_at("x", IncompleteReason::UnsupportedGit),
+        IncompleteReason::UnsupportedGit
+    );
+    assert_eq!(protocol_detail().as_deref(), Some(detail.as_str()));
+}
