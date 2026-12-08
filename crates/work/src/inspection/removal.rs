@@ -435,6 +435,7 @@ fn publish(
 // The Linux inspection path needs kernel features that macOS lacks. On macOS,
 // Git's own refusal of modified and untracked files is the safety check. When
 // the caller discards local content, both platforms use Git's own removal.
+mod held_start;
 mod simple;
 #[cfg(target_os = "macos")]
 pub(crate) use simple::command;
@@ -468,6 +469,9 @@ pub(crate) fn command(
     let guard = unlocked(crate::checkout_guard::CheckoutGuard::exclusive(
         &store, checkout,
     ))?;
+    if let Some(held) = held_start::held(&store, checkout)? {
+        return held_start::command(invocation, &mut store, &guard, held, options);
+    }
     let allocation = completion(&store, checkout)?;
     let a = &allocation;
     let mut common = unlocked_common(AllocationCommonLock::acquire(

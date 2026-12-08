@@ -77,6 +77,7 @@ task completion, stopped-writer confirmation and removal as separate decisions.
 | Dirty, untracked, ignored, draft or unsupported metadata | Report the hold and preserve bytes; obtain an explicit disposition. |
 | Capacity exhausted | Identify charged checkout IDs and next actions from status; keep the configured limits. |
 | Unknown native outcome or changed identity/boot | Keep the charge and evidence; stop automatic retries and request recovery guidance. |
+| A failed start left its checkout `held` | Report it; do not retry it. To end its charge, the operator inspects and removes any folder or Git registration it left, then confirms that writers stopped: preview with `work remove UUID`, then `work remove UUID --confirm-stopped`. Work refuses when the checkout was ever ready. |
 | Recorded native success awaiting reconciliation | Follow the CLI's exact UUID reconciliation instruction with stopped-writer confirmation; verify absence again. |
 | Restored backup has new filesystem identities | Recover selected work into fresh managed state; retain old authority as history. Do not rewrite SQL, markers or inode/boot bindings. |
 

@@ -2766,7 +2766,7 @@ fn create_with_git(
             }
         }
         let result = if a.request.reuse_branch {
-            crate::identity::query_with_git(
+            crate::identity::write_tree_with_git(
                 git,
                 repo,
                 &[
@@ -2782,7 +2782,7 @@ fn create_with_git(
                 ],
             )
         } else {
-            crate::identity::query_with_git(
+            crate::identity::write_tree_with_git(
                 git,
                 repo,
                 &[

@@ -25,10 +25,24 @@ pub struct CheckoutIdentity {
 fn hold(reason: &str) -> io::Error {
     io::Error::other(reason)
 }
+// An identity check reads metadata, so its time does not grow with the tree.
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+// A write of a whole tree takes time in proportion to the tree and to the load
+// of the host. A write killed part way leaves a partial checkout and a held
+// allocation, so allow a large tree, as removal does.
+const TREE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 fn git(
     invocation: &crate::git::GitInvocation,
     path: &Path,
     args: &[&std::ffi::OsStr],
+) -> io::Result<String> {
+    git_within(invocation, path, args, QUERY_TIMEOUT)
+}
+fn git_within(
+    invocation: &crate::git::GitInvocation,
+    path: &Path,
+    args: &[&std::ffi::OsStr],
+    timeout: std::time::Duration,
 ) -> io::Result<String> {
     let binding = invocation.require()?;
     let command = binding
@@ -61,9 +75,7 @@ fn git(
         })
         .map_err(|_| hold("Git binding changed before identity dispatch"))?;
     let output = command
-        .dispatch(|command| {
-            crate::bounded_process::output(command, std::time::Duration::from_secs(2), 1024 * 1024)
-        })
+        .dispatch(|command| crate::bounded_process::output(command, timeout, 1024 * 1024))
         .map_err(std::io::Error::other)?
         .map_err(hold)?;
     if !output.status.success() {
@@ -192,6 +204,20 @@ pub(crate) fn query_with_git(
         invocation,
         path,
         &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
+    )
+}
+/// The same controlled Git call as `query_with_git`, for a call that writes a
+/// whole tree (`git worktree add`): only its time limit differs.
+pub(crate) fn write_tree_with_git(
+    invocation: &crate::git::GitInvocation,
+    path: &Path,
+    args: &[&str],
+) -> io::Result<String> {
+    git_within(
+        invocation,
+        path,
+        &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
+        TREE_WRITE_TIMEOUT,
     )
 }
 impl CheckoutIdentity {
@@ -449,5 +475,24 @@ mod tests {
             .status()
             .unwrap()
             .success());
+    }
+
+    // A Git call of three seconds: past the limit of an identity check, well
+    // within the limit of a tree write.
+    #[test]
+    fn a_tree_write_outlasts_the_limit_of_an_identity_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let slow = ["-c", "alias.slow=!sleep 3", "slow"];
+        let git = crate::git::GitInvocation::new(None, None);
+        let started = std::time::Instant::now();
+        let error = super::query_with_git(&git, temp.path(), &slow).unwrap_err();
+        assert!(
+            error.to_string().starts_with("Git runtime limit reached"),
+            "{error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let started = std::time::Instant::now();
+        super::write_tree_with_git(&git, temp.path(), &slow).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(3));
     }
 }
