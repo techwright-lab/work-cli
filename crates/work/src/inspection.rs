@@ -480,7 +480,6 @@ fn collect_with_git(
     policies: &ValidatedPolicies,
     #[cfg(test)] before_repeat: Option<&mut dyn FnMut(&mut Store)>,
 ) -> Result<Captured, InspectionError> {
-    PROTOCOL_DETAIL.with_borrow_mut(|last| *last = None);
     let mut b = Budget::with_git(invocation);
     let started = wall_time()?;
     let mut retained_context = None;
@@ -1016,50 +1015,6 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-thread_local! {
-    // The check and the bytes of this thread's last InvalidProtocol. Removal
-    // names them in its refusal; they never enter evidence or receipts.
-    static PROTOCOL_DETAIL: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-/// Records which check refused which bytes, and gives InvalidProtocol.
-fn invalid_protocol(detail: impl std::fmt::Display) -> IncompleteReason {
-    PROTOCOL_DETAIL.with_borrow_mut(|last| *last = Some(detail.to_string()));
-    IncompleteReason::InvalidProtocol
-}
-/// Names the file or command whose bytes an InvalidProtocol refused.
-fn protocol_at(place: impl std::fmt::Display, reason: IncompleteReason) -> IncompleteReason {
-    if reason == IncompleteReason::InvalidProtocol {
-        PROTOCOL_DETAIL.with_borrow_mut(|last| {
-            if let Some(detail) = last {
-                *detail = format!("{place}: {detail}");
-            }
-        });
-    }
-    reason
-}
-/// The detail of the InvalidProtocol of the last collection on this thread.
-#[cfg(not(target_os = "macos"))]
-fn take_protocol_detail() -> Option<String> {
-    PROTOCOL_DETAIL.with_borrow_mut(Option::take)
-}
-/// Unexpected bytes in a refusal: the first 64, printable ASCII as it is and
-/// each other byte as \xNN, then the full length.
-struct Shown<'a>(&'a [u8]);
-impl std::fmt::Display for Shown<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("\"")?;
-        for &c in self.0.iter().take(64) {
-            if (b' '..=b'~').contains(&c) && c != b'"' && c != b'\\' {
-                write!(f, "{}", char::from(c))?;
-            } else {
-                write!(f, "\\x{c:02x}")?;
-            }
-        }
-        let more = if self.0.len() > 64 { "..." } else { "" };
-        write!(f, "{more}\" ({} bytes)", self.0.len())
-    }
-}
 fn oid(bytes: &[u8], format: ObjectFormat) -> Result<Vec<u8>, IncompleteReason> {
     if bytes.len() != format.width() * 2
         || !bytes
@@ -1067,7 +1022,7 @@ fn oid(bytes: &[u8], format: ObjectFormat) -> Result<Vec<u8>, IncompleteReason> 
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
         || bytes.iter().all(|b| *b == b'0')
     {
-        return Err(invalid_protocol(format_args!("object id {}", Shown(bytes))));
+        return Err(IncompleteReason::InvalidProtocol);
     }
     Ok(bytes.to_vec())
 }
@@ -1096,25 +1051,21 @@ fn decimal(bytes: &[u8]) -> Result<u64, IncompleteReason> {
         || (bytes.len() > 1 && bytes[0] == b'0')
         || !bytes.iter().all(u8::is_ascii_digit)
     {
-        return Err(invalid_protocol(format_args!("decimal {}", Shown(bytes))));
+        return Err(IncompleteReason::InvalidProtocol);
     }
     bytes.iter().try_fold(0u64, |n, c| {
         n.checked_mul(10)
             .and_then(|n| n.checked_add(u64::from(*c - b'0')))
-            .ok_or_else(|| invalid_protocol(format_args!("decimal {}", Shown(bytes))))
+            .ok_or(IncompleteReason::InvalidProtocol)
     })
 }
 fn nul_records(bytes: &[u8]) -> Result<Vec<&[u8]>, IncompleteReason> {
     if bytes.is_empty() {
         return Ok(vec![]);
     }
-    // No bytes in the detail: Git config output can hold a credential.
-    let body = bytes.strip_suffix(&[0]).ok_or_else(|| {
-        invalid_protocol(format_args!(
-            "records of {} bytes without a final NUL",
-            bytes.len()
-        ))
-    })?;
+    let body = bytes
+        .strip_suffix(&[0])
+        .ok_or(IncompleteReason::InvalidProtocol)?;
     let rows: Vec<_> = body.split(|b| *b == 0).collect();
     if rows.len() > MAX_ENTRIES as usize * 4 {
         return Err(IncompleteReason::EntryBudget);
@@ -1145,7 +1096,7 @@ fn parse_stage(bytes: &[u8], format: ObjectFormat) -> Result<IndexMap, Incomplet
         let tab = row
             .iter()
             .position(|b| *b == b'\t')
-            .ok_or_else(|| invalid_protocol(format_args!("ls-files --stage row {}", Shown(row))))?;
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         let head: Vec<_> = row[..tab].split(|b| *b == b' ').collect();
         if head.len() != 3 || head[2] != b"0" {
             return Err(IncompleteReason::UnsupportedIndex);
@@ -1164,10 +1115,7 @@ fn parse_stage(bytes: &[u8], format: ObjectFormat) -> Result<IndexMap, Incomplet
             )
             .is_some()
         {
-            return Err(invalid_protocol(format_args!(
-                "ls-files --stage repeats {}",
-                Shown(&row[tab + 1..])
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
     }
     Ok(map)
@@ -1179,24 +1127,17 @@ fn apply_flags(bytes: &[u8], map: &mut IndexMap) -> Result<(), IncompleteReason>
             return Err(IncompleteReason::UnsupportedIndex);
         }
         let path = RawPath::from_bytes(&row[2..]).map_err(|_| IncompleteReason::InvalidPath)?;
-        let entry = map.get_mut(&path).ok_or_else(|| {
-            invalid_protocol(format_args!("ls-files -v unstaged {}", Shown(&row[2..])))
-        })?;
+        let entry = map
+            .get_mut(&path)
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         entry.assume_unchanged = row[0].is_ascii_lowercase();
         entry.skip_worktree = matches!(row[0], b'S' | b's');
         if !seen.insert(path) {
-            return Err(invalid_protocol(format_args!(
-                "ls-files -v repeats {}",
-                Shown(&row[2..])
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
     }
     if seen.len() != map.len() {
-        return Err(invalid_protocol(format_args!(
-            "ls-files -v names {} of {} staged paths",
-            seen.len(),
-            map.len()
-        )));
+        return Err(IncompleteReason::InvalidProtocol);
     }
     Ok(())
 }
@@ -1209,7 +1150,7 @@ fn parse_tree(bytes: &[u8], format: ObjectFormat) -> Result<IndexMap, Incomplete
         let tab = row
             .iter()
             .position(|b| *b == b'\t')
-            .ok_or_else(|| invalid_protocol(format_args!("ls-tree row {}", Shown(row))))?;
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         let header: Vec<_> = row[..tab].split(|b| *b == b' ').collect();
         if header.len() != 3 || header[1] != b"blob" {
             return Err(IncompleteReason::UnsupportedIndex);
@@ -1231,10 +1172,7 @@ fn parse_tree(bytes: &[u8], format: ObjectFormat) -> Result<IndexMap, Incomplete
             )
             .is_some()
         {
-            return Err(invalid_protocol(format_args!(
-                "ls-tree repeats {}",
-                Shown(&row[tab + 1..])
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
     }
     Ok(map)
@@ -1249,17 +1187,15 @@ struct Bytes<'a> {
     at: usize,
 }
 impl<'a> Bytes<'a> {
-    // Offsets only: these bytes can be blob content.
     fn take(&mut self, n: usize) -> Result<&'a [u8], IncompleteReason> {
-        let short = || {
-            invalid_protocol(format_args!(
-                "{n} bytes at offset {} of {}",
-                self.at,
-                self.bytes.len()
-            ))
-        };
-        let end = self.at.checked_add(n).ok_or_else(short)?;
-        let out = self.bytes.get(self.at..end).ok_or_else(short)?;
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or(IncompleteReason::InvalidProtocol)?;
+        let out = self
+            .bytes
+            .get(self.at..end)
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         self.at = end;
         Ok(out)
     }
@@ -1267,13 +1203,7 @@ impl<'a> Bytes<'a> {
         let n = self.bytes[self.at..]
             .iter()
             .position(|b| *b == delimiter)
-            .ok_or_else(|| {
-                invalid_protocol(format_args!(
-                    "no byte {delimiter:#04x} after offset {} of {}",
-                    self.at,
-                    self.bytes.len()
-                ))
-            })?;
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         let out = self.take(n)?;
         self.take(1)?;
         Ok(out)
@@ -1411,45 +1341,30 @@ fn parse_ignored(
 ) -> Result<BTreeMap<RawPath, bool>, IncompleteReason> {
     let rows = nul_records(bytes)?;
     if rows.len() != requested.len() * 4 {
-        return Err(invalid_protocol(format_args!(
-            "check-ignore gives {} fields for {} paths",
-            rows.len(),
-            requested.len()
-        )));
+        return Err(IncompleteReason::InvalidProtocol);
     }
     let mut result = BTreeMap::new();
     for (fields, path) in rows.as_chunks::<4>().0.iter().zip(requested) {
-        let echo = || {
-            invalid_protocol(format_args!(
-                "check-ignore echoes {} for {}",
-                Shown(fields[3]),
-                Shown(path.as_bytes())
-            ))
-        };
         // Git echoes the original stdin path, including our deliberate prefix.
         // Strip exactly that prefix; accept no normalization or alternate alias.
-        let echoed = fields[3].strip_prefix(b"./").ok_or_else(echo)?;
-        let echoed = RawPath::from_bytes(echoed).map_err(|_| echo())?;
+        let echoed = fields[3]
+            .strip_prefix(b"./")
+            .ok_or(IncompleteReason::InvalidProtocol)?;
+        let echoed = RawPath::from_bytes(echoed).map_err(|_| IncompleteReason::InvalidProtocol)?;
         if &echoed != path {
-            return Err(echo());
+            return Err(IncompleteReason::InvalidProtocol);
         }
         let ignored = if fields[..3].iter().all(|v| v.is_empty()) {
             false
         } else {
             if fields[0].is_empty() || fields[2].is_empty() || decimal(fields[1])? == 0 {
-                return Err(invalid_protocol(format_args!(
-                    "check-ignore partial match for {}",
-                    Shown(path.as_bytes())
-                )));
+                return Err(IncompleteReason::InvalidProtocol);
             }
             // A final negative pattern is an explicit non-match, not ignored.
             fields[2].first() != Some(&b'!')
         };
         if result.insert(path.clone(), ignored).is_some() {
-            return Err(invalid_protocol(format_args!(
-                "check-ignore repeats {}",
-                Shown(path.as_bytes())
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
     }
     Ok(result)
@@ -1801,10 +1716,11 @@ fn valid_ref(name: &[u8]) -> bool {
         })
 }
 fn line(bytes: &[u8]) -> Result<&[u8], IncompleteReason> {
-    let invalid = || invalid_protocol(format_args!("one line {}", Shown(bytes)));
-    let value = bytes.strip_suffix(b"\n").ok_or_else(invalid)?;
+    let value = bytes
+        .strip_suffix(b"\n")
+        .ok_or(IncompleteReason::InvalidProtocol)?;
     if value.contains(&b'\n') || value.contains(&0) {
-        return Err(invalid());
+        return Err(IncompleteReason::InvalidProtocol);
     }
     Ok(value)
 }
@@ -1864,8 +1780,7 @@ fn parse_config(bytes: &[u8], b: &mut Budget) -> Result<Option<ObjectFormat>, In
     )?;
     let mut seen = BTreeSet::new();
     let mut format = None;
-    let rows = nul_records(&output).map_err(|r| protocol_at("git config --list", r))?;
-    for row in rows {
+    for row in nul_records(&output)? {
         let n = row
             .iter()
             .position(|c| *c == b'\n')
@@ -1927,7 +1842,7 @@ fn collect_refs(
             collect_refs(m, &path, depth + 1, format, b, out)?;
         } else {
             let data = m.required(&path, b)?;
-            let value = line(&data).map_err(|r| protocol_at(Shown(&path), r))?;
+            let value = line(&data)?;
             if let Some(target) = value.strip_prefix(b"ref: ") {
                 // `git clone` writes refs/remotes/<remote>/HEAD as a symbolic ref.
                 // It names no object, so it adds nothing to the map.
@@ -1936,8 +1851,7 @@ fn collect_refs(
                 }
                 continue;
             }
-            let id = oid(value, format).map_err(|r| protocol_at(Shown(&path), r))?;
-            out.insert(path, id);
+            out.insert(path, oid(value, format)?);
         }
     }
     Ok(())
@@ -2039,7 +1953,7 @@ fn object_storage(
                     .or_else(|| base.strip_suffix(b".idx"))
                     .or_else(|| base.strip_suffix(b".rev"))
                     .ok_or(IncompleteReason::UnsupportedGit)?;
-                oid(id, format).map_err(|r| protocol_at(Shown(&joined(&path, &name)), r))?;
+                oid(id, format)?;
                 let file = |suffix: &[u8]| {
                     let mut name = b"pack-".to_vec();
                     name.extend(id);
@@ -2076,7 +1990,7 @@ fn object_storage(
         for file in m.list(&path, b)? {
             let mut object = name.clone();
             object.extend(&file);
-            oid(&object, format).map_err(|r| protocol_at(Shown(&joined(&path, &file)), r))?;
+            oid(&object, format)?;
             m.required(&joined(&path, &file), b)?;
         }
     }
@@ -2117,8 +2031,7 @@ impl GitInputs {
         {
             return Err(IncompleteReason::UnsupportedGit);
         }
-        let gitdir = absolute_gitdir(&private.required(b"gitdir", b)?)
-            .map_err(|r| protocol_at("private gitdir", r))?;
+        let gitdir = absolute_gitdir(&private.required(b"gitdir", b)?)?;
         if gitdir != identity.path.join(".git") {
             return Err(IncompleteReason::UnsupportedGit);
         }
@@ -2182,17 +2095,14 @@ impl GitInputs {
             }
         }
         let mut refs = match common.optional(b"packed-refs", b)? {
-            Some(data) => packed_refs(&data, format).map_err(|r| protocol_at("packed-refs", r))?,
+            Some(data) => packed_refs(&data, format)?,
             None => BTreeMap::new(),
         };
         collect_refs(&mut common, b"refs", 0, format, b, &mut refs)?;
         let has_graph = object_storage(&mut common, format, b)?;
-        let index = parse_index(&private.required(b"index", b)?, format)
-            .map_err(|r| protocol_at("private index", r))?;
-        let (head, _) = head_value(&private.required(b"HEAD", b)?, &refs, format)
-            .map_err(|r| protocol_at("private HEAD", r))?;
-        let (main_head, main_branch) = head_value(&common.required(b"HEAD", b)?, &refs, format)
-            .map_err(|r| protocol_at("HEAD", r))?;
+        let index = parse_index(&private.required(b"index", b)?, format)?;
+        let (head, _) = head_value(&private.required(b"HEAD", b)?, &refs, format)?;
+        let (main_head, main_branch) = head_value(&common.required(b"HEAD", b)?, &refs, format)?;
         let main_path = identity
             .common_git_dir
             .parent()
@@ -2220,9 +2130,7 @@ impl GitInputs {
             if common.required(&joined(&prefix, b"commondir"), b)? != b"../..\n" {
                 return Err(IncompleteReason::UnsupportedGit);
             }
-            let gitdir = joined(&prefix, b"gitdir");
-            let endpoint = absolute_gitdir(&common.required(&gitdir, b)?)
-                .map_err(|r| protocol_at(Shown(&gitdir), r))?;
+            let endpoint = absolute_gitdir(&common.required(&joined(&prefix, b"gitdir"), b)?)?;
             let path = endpoint
                 .parent()
                 .ok_or(IncompleteReason::UnsupportedGit)?
@@ -2232,9 +2140,11 @@ impl GitInputs {
             if !paths.insert(path.clone()) {
                 return Err(IncompleteReason::UnsupportedGit);
             }
-            let head_path = joined(&prefix, b"HEAD");
-            let (oid, branch) = head_value(&common.required(&head_path, b)?, &refs, format)
-                .map_err(|r| protocol_at(Shown(&head_path), r))?;
+            let (oid, branch) = head_value(
+                &common.required(&joined(&prefix, b"HEAD"), b)?,
+                &refs,
+                format,
+            )?;
             let locked = common.optional(&joined(&prefix, b"locked"), b)?.is_some();
             let mut missing = false;
             if !locked {
@@ -2389,22 +2299,19 @@ fn check_registrations(
     format: ObjectFormat,
 ) -> Result<(), IncompleteReason> {
     let rows = nul_records(bytes)?;
-    let unexpected = |what: &str, row: &[u8]| {
-        invalid_protocol(format_args!("worktree list {what} {}", Shown(row)))
-    };
     let mut at = 0;
     let mut seen = BTreeSet::new();
     while at < rows.len() {
         let path = rows[at]
             .strip_prefix(b"worktree ")
-            .ok_or_else(|| unexpected("row", rows[at]))?;
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         at += 1;
         let registration = expected
             .iter()
             .find(|r| r.path == path)
-            .ok_or_else(|| unexpected("names unregistered", path))?;
+            .ok_or(IncompleteReason::InvalidProtocol)?;
         if !seen.insert(path.to_vec()) {
-            return Err(unexpected("repeats", path));
+            return Err(IncompleteReason::InvalidProtocol);
         }
         let mut head = None;
         let mut branch = None;
@@ -2416,11 +2323,11 @@ fn check_registrations(
             at += 1;
             if let Some(value) = row.strip_prefix(b"HEAD ") {
                 if head.replace(oid(value, format)?).is_some() {
-                    return Err(unexpected("row", row));
+                    return Err(IncompleteReason::InvalidProtocol);
                 }
             } else if let Some(value) = row.strip_prefix(b"branch ") {
                 if branch.replace(value.to_vec()).is_some() || !ref_name(value) {
-                    return Err(unexpected("row", row));
+                    return Err(IncompleteReason::InvalidProtocol);
                 }
             } else if row == b"detached" && !detached {
                 detached = true;
@@ -2429,7 +2336,7 @@ fn check_registrations(
             } else if row.starts_with(b"prunable ") && !prunable {
                 prunable = true;
             } else {
-                return Err(unexpected("row", row));
+                return Err(IncompleteReason::InvalidProtocol);
             }
         }
         if at == rows.len()
@@ -2439,16 +2346,12 @@ fn check_registrations(
             || locked != registration.locked
             || prunable != registration.missing
         {
-            return Err(unexpected("differs from the Git folder for", path));
+            return Err(IncompleteReason::InvalidProtocol);
         }
         at += 1;
     }
     if seen.len() != expected.len() {
-        return Err(invalid_protocol(format_args!(
-            "worktree list names {} of {} registrations",
-            seen.len(),
-            expected.len()
-        )));
+        return Err(IncompleteReason::InvalidProtocol);
     }
     Ok(())
 }
@@ -2470,7 +2373,7 @@ fn check_status(
                 || !fields[1].iter().all(|c| b".MADT".contains(c))
                 || fields[2] != b"N..."
             {
-                return Err(invalid_protocol(format_args!("status row {}", Shown(row))));
+                return Err(IncompleteReason::InvalidProtocol);
             }
             for value in &fields[3..6] {
                 if *value != b"000000" {
@@ -2479,17 +2382,12 @@ fn check_status(
             }
             let path = RawPath::from_bytes(fields[8]).map_err(|_| IncompleteReason::InvalidPath)?;
             for (object, map) in [(fields[6], tree), (fields[7], index)] {
-                let differs = if let Some(entry) = map.get(&path) {
-                    oid(object, format)? != entry.oid
-                } else {
-                    object.len() != format.width() * 2 || object.iter().any(|c| *c != b'0')
-                };
-                if differs {
-                    return Err(invalid_protocol(format_args!(
-                        "status object {} for {}",
-                        Shown(object),
-                        Shown(fields[8])
-                    )));
+                if let Some(entry) = map.get(&path) {
+                    if oid(object, format)? != entry.oid {
+                        return Err(IncompleteReason::InvalidProtocol);
+                    }
+                } else if object.len() != format.width() * 2 || object.iter().any(|c| *c != b'0') {
+                    return Err(IncompleteReason::InvalidProtocol);
                 }
             }
             fields[8]
@@ -2499,10 +2397,7 @@ fn check_status(
         let path = path.strip_suffix(b"/").unwrap_or(path);
         let path = RawPath::from_bytes(path).map_err(|_| IncompleteReason::InvalidPath)?;
         if !seen.insert(path) {
-            return Err(invalid_protocol(format_args!(
-                "status repeats {}",
-                Shown(row)
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
     }
     Ok(())
@@ -2600,16 +2495,10 @@ impl GitProof {
                 ObjectFormat::Sha256 => b"sha256\n",
             }
         {
-            return Err(invalid_protocol(format_args!(
-                "rev-parse --show-object-format {}",
-                Shown(&format)
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
         let head = command(&["rev-parse", "--verify", "HEAD"], b"", false, b)?;
-        let head = line(&head)
-            .and_then(|value| oid(value, inputs.format))
-            .map_err(|r| protocol_at("rev-parse --verify HEAD", r))?;
-        if head != inputs.head {
+        if oid(line(&head)?, inputs.format)? != inputs.head {
             return Err(IncompleteReason::Changed);
         }
         check_registrations(
@@ -2626,15 +2515,10 @@ impl GitProof {
             &mut index,
         )?;
         if index != inputs.index {
-            return Err(invalid_protocol(format_args!(
-                "ls-files gives {} entries unlike the {} of the private index",
-                index.len(),
-                inputs.index.len()
-            )));
+            return Err(IncompleteReason::InvalidProtocol);
         }
-        let head_str = std::str::from_utf8(&inputs.head).map_err(|_| {
-            invalid_protocol(format_args!("HEAD object id {}", Shown(&inputs.head)))
-        })?;
+        let head_str =
+            std::str::from_utf8(&inputs.head).map_err(|_| IncompleteReason::InvalidProtocol)?;
         let tree = parse_tree(
             &command(
                 &["ls-tree", "-r", "-z", "--full-tree", head_str],
@@ -2714,12 +2598,9 @@ impl GitProof {
         let mut expected = Vec::new();
         if !ids.is_empty() {
             let output = command(&["cat-file", "--batch-check"], &input, false, b)?;
-            let body = output.strip_suffix(b"\n").ok_or_else(|| {
-                invalid_protocol(format_args!(
-                    "cat-file --batch-check output of {} bytes without a final newline",
-                    output.len()
-                ))
-            })?;
+            let body = output
+                .strip_suffix(b"\n")
+                .ok_or(IncompleteReason::InvalidProtocol)?;
             let rows: Vec<_> = body.split(|c| *c == b'\n').collect();
             if rows.len() != ids.len() {
                 return Err(IncompleteReason::InvalidObject);
