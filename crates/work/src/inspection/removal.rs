@@ -823,6 +823,73 @@ mod tests {
         assert!(!f.allocation.destination.exists());
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
     }
+    /// Give a finished checkout's records another device number and, when
+    /// `boot_id` is given, another boot: what a reboot leaves behind.
+    #[cfg(target_os = "linux")]
+    fn record_other_device(f: &ManagedFixture, boot_id: Option<&str>) {
+        use sha2::Digest;
+        let conn =
+            rusqlite::Connection::open(f.temp.path().join("authority/store.sqlite")).unwrap();
+        let checkout = f.allocation.checkout.to_string();
+        let (record, receipt): (String, String) = conn
+            .query_row(
+                "SELECT a.record,f.record FROM allocations a JOIN task_finishes f ON f.checkout=a.checkout WHERE a.checkout=?1",
+                [&checkout],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut allocation: crate::allocate::Allocation = serde_json::from_str(&record).unwrap();
+        let identity = allocation.identity.as_mut().unwrap();
+        if let Some(boot_id) = boot_id {
+            identity.boot_id = boot_id.into();
+        }
+        identity.directory.device += 1;
+        let record = serde_json::to_string(&allocation).unwrap();
+        let mut receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        receipt["identity"] = serde_json::to_value(&allocation.identity).unwrap();
+        receipt["allocation_digest"] =
+            serde_json::to_value(<[u8; 32]>::from(sha2::Sha256::digest(&record))).unwrap();
+        conn.execute(
+            "UPDATE allocations SET record=?1 WHERE checkout=?2",
+            (&record, &checkout),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_finishes SET record=?1 WHERE checkout=?2",
+            (receipt.to_string(), &checkout),
+        )
+        .unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_reboot_since_start_does_not_hold_removal() {
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        record_other_device(&f, Some("00000000-0000-4000-8000-000000000001"));
+        let removed = json(invoke(
+            &f,
+            &["remove", "inspection", "--confirm-stopped"],
+            None,
+        ));
+        assert_eq!(removed["outcome"], "removed");
+        assert!(!f.allocation.destination.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_new_device_in_the_same_boot_holds_removal() {
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        record_other_device(&f, None);
+        let held = invoke(&f, &["remove", "inspection", "--confirm-stopped"], None);
+        assert!(!held.status.success(), "{held:?}");
+        assert!(
+            String::from_utf8_lossy(&held.stderr).contains("inspection incomplete: [Changed]"),
+            "{held:?}"
+        );
+        assert!(f.allocation.destination.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+    }
     #[test]
     fn sha256_local_history_is_preserved() {
         let f = ManagedFixture::new("sha256", "2");

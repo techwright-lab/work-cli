@@ -2010,7 +2010,9 @@ impl GitInputs {
             .identity
             .as_ref()
             .ok_or(IncompleteReason::ContextUnavailable)?;
-        if !census.root_matches(identity.directory.device, identity.directory.inode) {
+        // The device is checked with the boot below: a reboot may renumber it.
+        let (device, inode) = census.root_dev_ino();
+        if inode != identity.directory.inode {
             return Err(IncompleteReason::Changed);
         }
         if census
@@ -2172,8 +2174,15 @@ impl GitInputs {
         if target != 1 {
             return Err(IncompleteReason::UnsupportedGit);
         }
+        // A checkout outlives a reboot, which gives a new boot identity and may
+        // give its filesystem a new device number (Btrfs does). Admit both as
+        // recovery does; a new device in the same boot is still a change.
         let boot = filesystem::boot_id(b)?;
-        if boot.strip_suffix(b"\n") != Some(identity.boot_id.as_bytes()) {
+        let current = boot
+            .strip_suffix(b"\n")
+            .and_then(|id| std::str::from_utf8(id).ok())
+            .ok_or(IncompleteReason::Changed)?;
+        if !crate::identity::device_fits(identity, current, device) {
             return Err(IncompleteReason::Changed);
         }
         let version = git_success(None, &["--version"], b"", b)?;
@@ -3631,8 +3640,8 @@ mod filesystem {
             }
             Sha256::digest(out).to_vec()
         }
-        pub(super) fn root_matches(&self, device: u64, inode: u64) -> bool {
-            self._held[0].identity.device == device && self._held[0].identity.inode == inode
+        pub(super) fn root_dev_ino(&self) -> (u64, u64) {
+            (self._held[0].identity.device, self._held[0].identity.inode)
         }
         pub(super) fn fingerprint(&self) -> Vec<u8> {
             let mut out = Vec::new();
