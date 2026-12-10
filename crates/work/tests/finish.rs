@@ -1085,3 +1085,36 @@ fn unknown_authority_is_not_initialized_and_arguments_are_sanitized() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&output.stderr).contains("secret-token-value"));
 }
+#[test]
+fn finish_accepts_a_checkout_whose_branch_was_rebased_onto_a_newer_base() {
+    let f = Fixture::new();
+    let a = allocated(&f);
+    let id = Uuid::parse_str(a["checkout"].as_str().unwrap()).unwrap();
+    let tree = std::path::Path::new(a["destination"].as_str().unwrap());
+    std::fs::write(tree.join("change"), b"work of the run").unwrap();
+    support::git(tree, &["add", "change"]);
+    support::git(tree, &["commit", "-m", "work of the run"]);
+    // The same start again, as the next run of the task does, records the
+    // commit of the run as the head of the checkout.
+    let again = f.start(
+        a["request"]["operation"].as_str().unwrap(),
+        "task",
+        "topic",
+        &[],
+    );
+    assert!(again.status.success(), "{again:?}");
+    let recorded = serde_json::from_slice::<serde_json::Value>(&again.stdout).unwrap();
+    assert_eq!(
+        recorded["identity"]["head"].as_str().unwrap(),
+        support::git(tree, &["rev-parse", "HEAD"])
+    );
+    std::fs::write(f.repo.join("base"), b"newer base").unwrap();
+    support::git(&f.repo, &["add", "base"]);
+    support::git(&f.repo, &["commit", "-m", "newer base"]);
+    support::git(tree, &["rebase", "main"]);
+    let output = finish(&f, id);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["task_finished"], true);
+    assert_eq!(report["outcome"], "succeeded");
+}
