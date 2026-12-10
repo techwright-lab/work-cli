@@ -1085,17 +1085,15 @@ fn unknown_authority_is_not_initialized_and_arguments_are_sanitized() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&output.stderr).contains("secret-token-value"));
 }
-#[test]
-fn finish_accepts_a_checkout_whose_branch_was_rebased_onto_a_newer_base() {
-    let f = Fixture::new();
-    let a = allocated(&f);
+/// A checkout whose recorded head is the commit of a run: the same start again
+/// after a commit in it, as the next run of a task does.
+fn recorded_run_commit(f: &Fixture) -> (serde_json::Value, Uuid) {
+    let a = allocated(f);
     let id = Uuid::parse_str(a["checkout"].as_str().unwrap()).unwrap();
     let tree = std::path::Path::new(a["destination"].as_str().unwrap());
     std::fs::write(tree.join("change"), b"work of the run").unwrap();
     support::git(tree, &["add", "change"]);
     support::git(tree, &["commit", "-m", "work of the run"]);
-    // The same start again, as the next run of the task does, records the
-    // commit of the run as the head of the checkout.
     let again = f.start(
         a["request"]["operation"].as_str().unwrap(),
         "task",
@@ -1103,11 +1101,18 @@ fn finish_accepts_a_checkout_whose_branch_was_rebased_onto_a_newer_base() {
         &[],
     );
     assert!(again.status.success(), "{again:?}");
-    let recorded = serde_json::from_slice::<serde_json::Value>(&again.stdout).unwrap();
+    let recorded: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(
         recorded["identity"]["head"].as_str().unwrap(),
         support::git(tree, &["rev-parse", "HEAD"])
     );
+    (recorded, id)
+}
+#[test]
+fn finish_accepts_a_checkout_whose_branch_was_rebased_onto_a_newer_base() {
+    let f = Fixture::new();
+    let (a, id) = recorded_run_commit(&f);
+    let tree = std::path::Path::new(a["destination"].as_str().unwrap());
     std::fs::write(f.repo.join("base"), b"newer base").unwrap();
     support::git(&f.repo, &["add", "base"]);
     support::git(&f.repo, &["commit", "-m", "newer base"]);
@@ -1117,4 +1122,32 @@ fn finish_accepts_a_checkout_whose_branch_was_rebased_onto_a_newer_base() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["task_finished"], true);
     assert_eq!(report["outcome"], "succeeded");
+}
+#[test]
+fn finish_without_capture_accepts_off_record_heads_only_on_the_base() {
+    for case in ["unrelated", "reset"] {
+        let f = Fixture::new();
+        let (a, id) = recorded_run_commit(&f);
+        let tree = std::path::Path::new(a["destination"].as_str().unwrap());
+        let accepted = match case {
+            // A history that does not descend from the base is refused.
+            "unrelated" => {
+                let root = support::git(tree, &["commit-tree", "HEAD^{tree}", "-m", "unrelated"]);
+                support::git(tree, &["reset", "--hard", &root]);
+                false
+            }
+            // A reset behind the recorded head descends from the base too:
+            // without capture, finish cannot tell it from a rebase.
+            "reset" => {
+                support::git(
+                    tree,
+                    &["reset", "--hard", a["base_commit"].as_str().unwrap()],
+                );
+                true
+            }
+            _ => unreachable!(),
+        };
+        let output = finish(&f, id);
+        assert_eq!(output.status.success(), accepted, "{case}: {output:?}");
+    }
 }
