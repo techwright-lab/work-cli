@@ -200,6 +200,42 @@ fn uuid_shaped_task_names_resolve_and_conflicting_ids_refuse() {
         .all(|c| c["task_finished"] == false));
 }
 
+/// The reads of each finished checkout scan the outbox. Status gave all of its
+/// checkouts one SQL budget, which a store with history exceeded: "store
+/// database failure". Each checkout takes the budget that finish and remove take.
+#[test]
+fn status_reads_finished_checkouts_of_a_store_with_history() {
+    let f = Fixture::new();
+    f.config(12, false);
+    for i in 0..12 {
+        let task = format!("task-{i}");
+        json(f.start(&uuid::Uuid::now_v7().to_string(), &task, &task, &[]));
+        json(command(&f, &["finish", &task]));
+    }
+    // The events of earlier checkouts. Keep the WAL files: a read-only open
+    // requires them.
+    let conn = rusqlite::Connection::open(f.temp.path().join("private/store.sqlite")).unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
+        INSERT INTO outbox(version,payload) SELECT 1,json_object('type','head_advanced','checkout',?1,'old',printf('%040d',i),'new',printf('%040d',i+1)) FROM n",
+        [uuid::Uuid::now_v7().to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let status = json(command(&f, &["status", "--json"]));
+    assert_eq!(status["charged"], 12);
+    assert!(status["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["task_finished"] == true));
+}
+
 #[test]
 fn human_status_explains_allocation_holds() {
     let f = Fixture::new();
