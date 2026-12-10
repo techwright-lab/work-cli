@@ -139,11 +139,23 @@ pub(crate) fn reconcile_under_lease(
     *a = current;
     Ok(())
 }
+/// The strict verifier: a moved HEAD must descend from the recorded head.
+/// Capture uses it.
 pub(crate) fn verify_with_git(
     git: &crate::git::GitInvocation,
     a: &Allocation,
 ) -> io::Result<CheckoutIdentity> {
-    verify_identity_with_git(git, a, false)
+    verify_identity_with_git(git, a, Moves::Descendants)
+}
+/// The verifier of the plain observation of a checkout without capture. It
+/// also accepts a branch rebased onto a newer base: a HEAD that descends from
+/// `base_commit` while the recorded head is still a commit. It cannot tell a
+/// rebase from a reset behind the recorded head.
+pub(crate) fn verify_rebased_with_git(
+    git: &crate::git::GitInvocation,
+    a: &Allocation,
+) -> io::Result<CheckoutIdentity> {
+    verify_identity_with_git(git, a, Moves::Rebased)
 }
 
 /// Narrow descriptor reader for the Gap-only verifier. Do not relax the legacy
@@ -202,14 +214,28 @@ pub(crate) fn verify_gap_with_git(
         return Err(allocate::err("Gap common directory changed"));
     }
     gap_metadata(&prior.private_git_dir.join("work-lease.json"))?;
-    verify_identity_with_git(git, a, true)
+    verify_identity_with_git(git, a, Moves::Gap)
+}
+
+/// Which moves of HEAD away from the recorded head a verifier accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    /// A ready checkout whose HEAD descends from the recorded head.
+    Descendants,
+    /// As `Descendants`, or a ready checkout whose HEAD descends from
+    /// `base_commit` while the recorded head is still a commit.
+    Rebased,
+    /// A HEAD that descends from the recorded head at any stage, with the
+    /// metadata read through the Gap descriptor reader.
+    Gap,
 }
 
 fn verify_identity_with_git(
     git: &crate::git::GitInvocation,
     a: &Allocation,
-    gap_descendants: bool,
+    moves: Moves,
 ) -> io::Result<CheckoutIdentity> {
+    let gap_descendants = moves == Moves::Gap;
     let fail = || allocate::err("insufficient allocation identity");
     let prior = a.identity.as_ref().ok_or_else(fail)?;
     for path in [
@@ -242,11 +268,21 @@ fn verify_identity_with_git(
         if !gap_descendants && a.stage != "ready" {
             return Err(fail());
         }
-        crate::identity::query_with_git(
-            git,
-            &a.destination,
-            &["merge-base", "--is-ancestor", &prior.head, &current.head],
-        )?;
+        let descends = |ancestor: &str| {
+            crate::identity::query_with_git(
+                git,
+                &a.destination,
+                &["merge-base", "--is-ancestor", ancestor, &current.head],
+            )
+        };
+        if let Err(error) = descends(&prior.head) {
+            if moves != Moves::Rebased {
+                return Err(error);
+            }
+            let recorded = format!("{}^{{commit}}", prior.head);
+            crate::identity::query_with_git(git, &a.destination, &["cat-file", "-e", &recorded])?;
+            descends(&a.base_commit)?;
+        }
     }
     let path = prior.private_git_dir.join("work-lease.json");
     let marker: Marker = serde_json::from_slice(&if gap_descendants {

@@ -623,6 +623,7 @@ fn physical_evidence_with_git(
     git: &crate::git::GitInvocation,
     a: &Allocation,
     charged: &std::path::Path,
+    captured: bool,
 ) -> io::Result<PhysicalEvidence> {
     let source_path = a
         .request
@@ -635,7 +636,13 @@ fn physical_evidence_with_git(
     if source.common_git_dir != charged {
         return Err(err("source authority changed"));
     }
-    let checkout = crate::recovery::verify_with_git(git, a)?;
+    // A checkout with capture keeps the strict rule; one without capture also
+    // accepts a branch rebased onto a newer base.
+    let checkout = if captured {
+        crate::recovery::verify_with_git(git, a)?
+    } else {
+        crate::recovery::verify_rebased_with_git(git, a)?
+    };
     let marker = RawMarker::capture(&checkout.private_git_dir.join("work-lease.json"))?;
     let decoded: crate::recovery::Marker = serde_json::from_slice(&marker.bytes)?;
     if decoded != crate::recovery::Marker::from(a) {
@@ -700,8 +707,9 @@ fn collect_physical_with_git(
         [a.checkout.to_string()],
         |r| r.get(0),
     ))?;
-    let evidence =
-        physical_evidence_with_git(git, &a, std::path::Path::new(&charged)).and_then(|evidence| {
+    let captured = db(crate::capture_requirement::read(&store.conn, a.checkout))?.is_some();
+    let evidence = physical_evidence_with_git(git, &a, std::path::Path::new(&charged), captured)
+        .and_then(|evidence| {
             if creation_source.is_some_and(|source| *source != evidence.source) {
                 return Err(err("creation source changed before acknowledgment"));
             }
@@ -717,7 +725,7 @@ fn collect_physical_with_git(
     // Repeat actual Git and raw-marker evidence, not just path/stat equality.
     // Never reset the first observation's deadline after this recheck.
     let evidence = evidence.and_then(|first| {
-        let fresh = physical_evidence_with_git(git, &a, std::path::Path::new(&charged))?;
+        let fresh = physical_evidence_with_git(git, &a, std::path::Path::new(&charged), captured)?;
         if fresh != first {
             return Err(err("physical evidence changed during observation"));
         }
@@ -1116,6 +1124,45 @@ mod physical_tests {
         )
         .unwrap();
         (temp, config, allocation)
+    }
+    #[test]
+    fn only_the_plain_verifier_accepts_a_rebase_and_only_onto_the_base() {
+        let (temp, _config, allocation) = fixture();
+        let git_invocation = crate::git::GitInvocation::new(None, None);
+        let tree = allocation.destination.clone();
+        let head = || crate::identity::query(&tree, &["rev-parse", "HEAD"]).unwrap();
+        git(&tree, &["commit", "--allow-empty", "-m", "work of the run"]);
+        // The run's commit is the recorded head, as a refresh records it.
+        let mut recorded = allocation.clone();
+        recorded.identity.as_mut().unwrap().head = head();
+        let with_head = |value: &str| {
+            let mut a = recorded.clone();
+            a.identity.as_mut().unwrap().head = value.to_owned();
+            a
+        };
+        git(
+            &temp.path().join("repo"),
+            &["commit", "--allow-empty", "-m", "newer base"],
+        );
+        git(&tree, &["rebase", "main"]);
+        assert!(crate::recovery::verify_rebased_with_git(&git_invocation, &recorded).is_ok());
+        assert!(
+            crate::recovery::verify_with_git(&git_invocation, &recorded).is_err(),
+            "the strict rule of capture refuses a rebase"
+        );
+        assert!(
+            crate::recovery::verify_rebased_with_git(&git_invocation, &with_head(&"a".repeat(40)))
+                .is_err(),
+            "a recorded head that is not a commit is refused"
+        );
+        let unrelated =
+            crate::identity::query(&tree, &["commit-tree", "HEAD^{tree}", "-m", "unrelated"])
+                .unwrap();
+        git(&tree, &["reset", "--hard", &unrelated]);
+        assert!(
+            crate::recovery::verify_rebased_with_git(&git_invocation, &recorded).is_err(),
+            "a head that does not descend from the base is refused"
+        );
     }
     #[test]
     fn schema_participation_covers_precheckout_allocation() {
