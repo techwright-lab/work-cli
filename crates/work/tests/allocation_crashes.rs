@@ -885,6 +885,52 @@ fn a_slow_git_worktree_add_still_starts() {
     assert!(!lock.exists());
 }
 
+// On a busy host both the Git add and the observation of the new checkout are
+// slow. Here the add waits 20 s for the branch lock, and the observation after
+// it takes 12 s more: past one 30 s clock for both, within 30 s for the
+// observation alone.
+#[test]
+fn a_slow_add_and_a_slow_observation_still_start() {
+    let f = Fixture::new();
+    git(&f.repo, &["config", "core.filesRefLockTimeout", "60000"]);
+    let config =
+        Config::from_text(&std::fs::read_to_string(f.temp.path().join("config.toml")).unwrap())
+            .unwrap();
+    let request = Start {
+        operation: Uuid::now_v7(),
+        repository: Some(f.repo.clone()),
+        root: Some(f.root.clone()),
+        actor: Some("alice".into()),
+        owner: None,
+        task: "task".into(),
+        branch: Some("topic".into()),
+        base: "main".into(),
+        reuse_branch: false,
+        reset_branch: false,
+        destination: None,
+        refs: vec![],
+    };
+    let lock = f.repo.join(".git/refs/heads/topic.lock");
+    let mut release = None;
+    let result = start_observed(&config, request, |at| match at {
+        "intent" => {
+            std::fs::write(&lock, b"").unwrap();
+            let lock = lock.clone();
+            release = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                std::fs::remove_file(lock).unwrap();
+            }));
+        }
+        "marker" => std::thread::sleep(std::time::Duration::from_secs(12)),
+        _ => {}
+    });
+    release.expect("the start reached the Git add").join().unwrap();
+    let allocation = result.unwrap();
+    assert_eq!(allocation.stage, "ready");
+    assert!(f.checkout("task").join(".git").is_file());
+    assert_eq!(f.store().charged(&f.repo, None).unwrap(), 1);
+}
+
 #[test]
 fn reservations_are_not_writer_ready() {
     let f = Fixture::new();
