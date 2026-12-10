@@ -148,18 +148,11 @@ fn times(store: &Store) -> Result<std::collections::HashMap<String, Times>> {
     Ok(times)
 }
 
-/// Status of each checkout. With `live`, only the checkouts that are not retired.
-pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
-    let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-    let mut report = Status::empty(config);
-    if config.store_dir.as_deref().is_some_and(missing)
-        && config.trusted_registry.as_deref().is_some_and(missing)
-    {
-        return Ok(report);
-    }
-    let store = open(config)?;
-    let _phase = store.sql_phase();
-    let mut times = times(&store)?;
+/// A checkout: its id, task, owner and state, and the record of its allocation.
+type Row = (String, String, String, String, Option<String>);
+
+/// The row of each checkout, ordered by id.
+fn rows(store: &Store) -> Result<Vec<Row>> {
     let count: i64 = store
         .conn
         .query_row("SELECT count(*) FROM checkouts", [], |r| r.get(0))?;
@@ -168,7 +161,7 @@ pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
     }
     let mut query = store.conn.prepare("SELECT c.id,c.task,c.owner,c.state,a.record FROM checkouts c LEFT JOIN allocations a ON a.checkout=c.id ORDER BY c.id")?;
     let mut rows = query.query([])?;
-    let mut checkouts = Vec::new();
+    let mut all = Vec::new();
     let mut bytes = 0usize;
     while let Some(row) = rows.next()? {
         // Validate all borrowed columns before allocating any of this row.
@@ -181,16 +174,41 @@ pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
                 _ => return Err(StoreError::Invalid),
             }
         }
-        if bytes > 2 * 1024 * 1024 || checkouts.len() >= 4096 {
+        if bytes > 2 * 1024 * 1024 || all.len() >= 4096 {
             return Err(StoreError::Invalid);
         }
-        let (id, task, owner, state, record): (String, String, String, String, Option<String>) = (
+        all.push((
             row.get(0)?,
             row.get(1)?,
             row.get(2)?,
             row.get(3)?,
             row.get(4)?,
-        );
+        ));
+    }
+    Ok(all)
+}
+
+/// Status of each checkout. With `live`, only the checkouts that are not retired.
+pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
+    let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    let mut report = Status::empty(config);
+    if config.store_dir.as_deref().is_some_and(missing)
+        && config.trusted_registry.as_deref().is_some_and(missing)
+    {
+        return Ok(report);
+    }
+    let store = open(config)?;
+    // The read-only store keeps one snapshot. The rows take one SQL phase, and
+    // the reads of each checkout take their own, as finish and remove take for
+    // one checkout: those reads scan the outbox, so one phase for every
+    // checkout grows with checkouts times events and exceeds its budget.
+    let (mut times, rows) = {
+        let _phase = store.sql_phase();
+        (times(&store)?, rows(&store)?)
+    };
+    let mut checkouts = Vec::new();
+    for (id, task, owner, state, record) in rows {
+        let _phase = store.sql_phase();
         let checkout = Uuid::parse_str(&id).map_err(|_| StoreError::Invalid)?;
         let allocation: Option<crate::allocate::Allocation> = record
             .as_deref()
