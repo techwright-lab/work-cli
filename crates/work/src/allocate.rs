@@ -1130,11 +1130,11 @@ mod physical_tests {
         let (temp, _config, allocation) = fixture();
         let git_invocation = crate::git::GitInvocation::new(None, None);
         let tree = allocation.destination.clone();
-        let head = || crate::identity::query(&tree, &["rev-parse", "HEAD"]).unwrap();
         git(&tree, &["commit", "--allow-empty", "-m", "work of the run"]);
         // The run's commit is the recorded head, as a refresh records it.
         let mut recorded = allocation.clone();
-        recorded.identity.as_mut().unwrap().head = head();
+        recorded.identity.as_mut().unwrap().head =
+            crate::identity::query(&tree, &["rev-parse", "HEAD"]).unwrap();
         let with_head = |value: &str| {
             let mut a = recorded.clone();
             a.identity.as_mut().unwrap().head = value.to_owned();
