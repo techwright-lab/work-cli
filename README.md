@@ -240,9 +240,9 @@ reported checkout UUID when necessary.
 
 `start` runs `git worktree add`, the Git call that writes the whole tree, with a
 limit of 600 seconds, the limit that removal uses. Each other Git call of a
-start reads metadata and has a limit of 2 seconds. Work also checks the new
-checkout within 30 seconds of the beginning of its creation, so a start whose
-add takes longer than about 30 seconds ends with a held checkout.
+start reads metadata and has a limit of 2 seconds. Work observes the source
+before the add within 30 seconds, and the new checkout after the add within 30
+seconds more: the time of the add counts toward neither.
 
 When a start fails after it charged the checkout, for example when Git exceeds
 its limit, the checkout is `held`: Work keeps its files, its record and its
@@ -255,10 +255,15 @@ the same task, with the same or a new `--operation`. The charge counts against
 
 - the history shows that the checkout never became ready, so no caller and no
   writer had it, and it has no other lifecycle history;
-- its folder and its Git registration are gone. Work deletes nothing of a held
-  start. When the failed start left a folder or a registration (Git may have
-  locked it), inspect it, keep what you need, and remove it yourself, for
-  example with `git worktree remove --force --force PATH`;
+- its folder and its Git registration are gone, or its folder holds no work: it
+  is the checkout that the start made, its `HEAD` is the base commit, it has no
+  per-worktree ref and no changed, untracked or ignored file, and its private
+  Git folder holds only the files that removal accepts. Then
+  `git worktree remove`, without force, deletes the folder and its
+  registration. Work deletes nothing else of a held start. When the failed
+  start left another folder or a registration (Git may have locked it),
+  inspect it, keep what you need, and remove it yourself, for example with
+  `git worktree remove --force --force PATH`;
 - the operator confirms with `--confirm-stopped` that all agents and editors
   stopped.
 

@@ -890,6 +890,144 @@ mod tests {
         assert!(f.allocation.destination.exists());
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
     }
+    /// A start whose observation of its new checkout failed: the checkout is
+    /// held in its folder, at the base commit, and was never ready.
+    fn held_start(f: &ManagedFixture, task: &str) -> std::path::PathBuf {
+        let config = crate::config::Config {
+            store_dir: Some(f.temp.path().join("authority")),
+            trusted_registry: Some(f.temp.path().join("registry")),
+            repositories: vec![f.repo.clone()],
+            roots: vec![f.root.clone()],
+            allocation: Some(crate::config::AllocationPolicy {
+                repository_limit: 10,
+                owner_limit: 10,
+                floor_bytes: 0,
+                warn_bytes: 0,
+                capture_sink: None,
+            }),
+            ..Default::default()
+        };
+        let request = crate::allocate::Start {
+            operation: Uuid::now_v7(),
+            repository: Some(f.repo.clone()),
+            root: Some(f.root.clone()),
+            actor: Some("fixture".into()),
+            owner: None,
+            task: task.into(),
+            branch: Some(task.into()),
+            base: "HEAD".into(),
+            reuse_branch: false,
+            reset_branch: false,
+            destination: None,
+            refs: vec![],
+        };
+        // The source repository moves after the checkout is made, so the
+        // observation of the new checkout fails and the start holds it.
+        let held = crate::allocate::start_observed(&config, request, |at| {
+            if at == "marker" {
+                crate::inspection::fixture::git(
+                    &f.repo,
+                    &["commit", "--allow-empty", "-m", "moved"].map(std::ffi::OsStr::new),
+                );
+            }
+        });
+        assert!(held.is_err(), "{held:?}");
+        let status = json(invoke(f, &["status", "--json"], None));
+        let row = status["checkouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task"] == task)
+            .unwrap()
+            .clone();
+        assert_eq!(row["state"], "held");
+        std::path::PathBuf::from(row["path"].as_str().unwrap())
+    }
+    #[test]
+    fn a_held_start_whose_checkout_holds_no_work_is_removed_and_released() {
+        #[cfg(target_os = "macos")]
+        let f = ManagedFixture::recovery("sha1", "2");
+        #[cfg(not(target_os = "macos"))]
+        let f = ManagedFixture::new("sha1", "2");
+        let path = held_start(&f, "held");
+        assert!(path.join(".git").is_file());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 2);
+        let git = |args: &[&str]| {
+            crate::inspection::fixture::git(
+                &path,
+                &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
+            )
+        };
+        let base = String::from_utf8(
+            Command::new("git")
+                .current_dir(&path)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let base = base.trim().to_owned();
+        // Work of any kind keeps the folder and the charge.
+        for work in ["untracked", "ignored", "changed", "commit"] {
+            match work {
+                "untracked" => std::fs::write(path.join("notes"), "notes\n").unwrap(),
+                "ignored" => {
+                    std::fs::create_dir(path.join("cache")).unwrap();
+                    std::fs::write(path.join("cache/build"), "build\n").unwrap();
+                }
+                "changed" => std::fs::write(path.join("tracked"), "changed\n").unwrap(),
+                _ => git(&["commit", "--allow-empty", "-m", "work"]),
+            }
+            for args in [
+                &["remove", "held"][..],
+                &["remove", "held", "--confirm-stopped"],
+            ] {
+                let held = invoke(&f, args, None);
+                assert!(!held.status.success(), "{work}: {held:?}");
+                assert!(
+                    String::from_utf8_lossy(&held.stderr).contains("left the folder"),
+                    "{work}: {held:?}"
+                );
+            }
+            assert!(path.join(".git").is_file(), "{work}");
+            assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 2);
+            match work {
+                "untracked" => std::fs::remove_file(path.join("notes")).unwrap(),
+                "ignored" => std::fs::remove_dir_all(path.join("cache")).unwrap(),
+                "changed" => git(&["checkout", "--", "tracked"]),
+                _ => git(&["reset", "--hard", &base]),
+            }
+        }
+
+        let preview = json(invoke(&f, &["remove", "held"], None));
+        assert_eq!(preview["outcome"], "preview");
+        assert_eq!(preview["charge_retained"], true);
+        assert!(preview["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("holds no work"));
+        assert!(path.join(".git").is_file());
+        let released = json(invoke(&f, &["remove", "held", "--confirm-stopped"], None));
+        assert_eq!(released["outcome"], "released");
+        assert_eq!(released["charge_retained"], false);
+        assert!(!path.exists());
+        let listed = Command::new("git")
+            .current_dir(&f.repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&listed.stdout).contains(path.to_str().unwrap()));
+        let branch = Command::new("git")
+            .current_dir(&f.repo)
+            .args(["rev-parse", "refs/heads/held"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), base);
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+        let again = json(invoke(&f, &["remove", "held", "--confirm-stopped"], None));
+        assert_eq!(again["outcome"], "released");
+    }
     #[test]
     fn sha256_local_history_is_preserved() {
         let f = ManagedFixture::new("sha256", "2");

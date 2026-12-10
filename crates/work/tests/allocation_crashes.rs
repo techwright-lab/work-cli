@@ -924,7 +924,10 @@ fn a_slow_add_and_a_slow_observation_still_start() {
         "marker" => std::thread::sleep(std::time::Duration::from_secs(12)),
         _ => {}
     });
-    release.expect("the start reached the Git add").join().unwrap();
+    release
+        .expect("the start reached the Git add")
+        .join()
+        .unwrap();
     let allocation = result.unwrap();
     assert_eq!(allocation.stage, "ready");
     assert!(f.checkout("task").join(".git").is_file());
