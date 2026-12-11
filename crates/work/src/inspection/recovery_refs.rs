@@ -338,11 +338,20 @@ impl AllocationCommonLock {
             .revalidate(store, &self.key, &self.key.path)
             .map_err(crate::allocate::err)
     }
-    /// Clock/counters only, safe at the SQL commit boundary. Never restart Budget.
+    /// Clock/counters only, safe at the SQL commit boundary. Never restart
+    /// Budget here; see `after_tree_write`.
     pub(crate) fn check_budget(&mut self) -> std::io::Result<()> {
         self.budget
             .check()
             .map_err(|_| crate::allocate::err("allocation observation budget expired"))
+    }
+    /// The one place where a new Budget starts: after a write of a whole tree
+    /// (`git worktree add` or `git worktree remove`). Its time grows with the
+    /// tree and the load of the host, and Git bounds it by its own limit. Each
+    /// observation after the write is new, and the next `revalidate` compares
+    /// the common identity again under this new clock.
+    pub(crate) fn after_tree_write(&mut self) {
+        self.budget = Budget::new();
     }
 }
 

@@ -124,7 +124,7 @@ fn printable(bytes: &[u8]) -> String {
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
         .collect()
 }
-fn listed(paths: &[String]) -> String {
+pub(super) fn listed(paths: &[String]) -> String {
     let mut text = paths[..paths.len().min(SHOWN_PATHS)].join(", ");
     if paths.len() > SHOWN_PATHS {
         text.push_str(&format!(" and {} more", paths.len() - SHOWN_PATHS));
@@ -132,14 +132,14 @@ fn listed(paths: &[String]) -> String {
     text
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Tracked,
     Untracked,
     Ignored,
 }
 /// Local content in `git status` order. A wholly untracked or ignored directory
 /// is one entry that ends in `/`.
-fn content(
+pub(super) fn content(
     invocation: &Invocation,
     a: &Allocation,
     excludes: &[String],
@@ -252,7 +252,7 @@ fn object_id(text: &str) -> Result<String> {
 /// HEAD plus the commits that per-worktree refs name, which removal deletes with
 /// the checkout's private administration. A tag is peeled to its commit; a ref
 /// that names no commit refuses. Sorted and unique.
-fn roots(invocation: &Invocation, a: &Allocation) -> Result<Vec<String>> {
+pub(super) fn roots(invocation: &Invocation, a: &Allocation) -> Result<Vec<String>> {
     let cwd = Some(a.destination.as_path());
     let head = success(
         invocation,
@@ -528,7 +528,12 @@ fn gone(invocation: &Invocation, a: &Allocation) -> Result<()> {
     }
     Ok(())
 }
-fn remove(invocation: &Invocation, a: &Allocation, excludes: &[String], force: bool) -> Result<()> {
+pub(super) fn remove(
+    invocation: &Invocation,
+    a: &Allocation,
+    excludes: &[String],
+    force: bool,
+) -> Result<()> {
     let common = identity(a)?
         .common_git_dir
         .to_str()

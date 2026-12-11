@@ -2769,9 +2769,10 @@ fn create_with_git(
     let lease = lifecycle_lock(store)?;
     a.stage = "creating".into();
     save_checked_under_lease(store, &a, &lease, Some(&before))?;
-    let creating = Predecessor::read(store, &a, started)?;
+    let mut creating = Predecessor::read(store, &a, started)?;
     drop(lease);
     boundary("intent");
+    let mut added = started;
     let physical = (|| {
         if normalize(config, a.request.clone())? != a.request {
             return Err(err("creation request changed"));
@@ -2849,6 +2850,11 @@ fn create_with_git(
         };
         boundary("created");
         result?;
+        // The add wrote the whole tree, and its time grows with the tree and
+        // the load of the host. The observation of the new checkout starts both
+        // 30 s clocks anew: each fact below is observed after the add.
+        added = std::time::Instant::now();
+        common.after_tree_write();
         recheck_creation_root(&root, a.request.root.as_ref().unwrap())?;
         if CheckoutIdentity::inspect_with_git(git, repo)? != source {
             return Err(err("source changed during Git add"));
@@ -2872,11 +2878,13 @@ fn create_with_git(
             return Err(error);
         }
     };
+    // The SQL context to compare stays the one read before the add.
+    creating.started = added;
     let lease = lifecycle_lock(store)?;
     a.identity = Some(identity);
     a.stage = "created".into();
     save_checked_under_lease(store, &a, &lease, Some(&creating))?;
-    let created = Predecessor::read(store, &a, started)?;
+    let created = Predecessor::read(store, &a, added)?;
     drop(lease);
     boundary("identity");
     let marker_result = (|| {
