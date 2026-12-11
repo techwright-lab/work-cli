@@ -110,10 +110,14 @@ fn history(store: &Store, checkout: Uuid) -> Result<Option<journal::History>> {
     checked(journal::history(&store.conn, checkout))
 }
 #[cfg(not(target_os = "macos"))]
-fn incomplete_inspection(reasons: &[IncompleteReason]) -> String {
+fn incomplete_inspection(reasons: &[IncompleteReason], about: Option<&str>) -> String {
     let mut message = format!("inspection incomplete: {reasons:?}");
     if reasons.contains(&IncompleteReason::UnsupportedGit) {
         message.push_str("; requires a `git version MAJOR.MINOR.PATCH` line from selected Git and a supported repository layout");
+    }
+    if let Some(about) = about {
+        message.push_str("; ");
+        message.push_str(about);
     }
     message
 }
@@ -136,7 +140,10 @@ fn clean(
         None,
     ))?;
     if captured.observation.coverage() != Coverage::Complete {
-        return Err(incomplete_inspection(captured.observation.reasons()));
+        return Err(incomplete_inspection(
+            captured.observation.reasons(),
+            captured.observation.about(),
+        ));
     }
     if !captured.observation.findings().is_empty() {
         return Err("dirty, untracked or ignored content; commit or move it before removal".into());
@@ -677,10 +684,10 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn unsupported_git_explains_layout_without_mislabeling_other_holds() {
-        let message = incomplete_inspection(&[IncompleteReason::UnsupportedGit]);
+        let message = incomplete_inspection(&[IncompleteReason::UnsupportedGit], None);
         assert!(message.contains("supported repository layout"), "{message}");
         assert_eq!(
-            incomplete_inspection(&[IncompleteReason::Changed]),
+            incomplete_inspection(&[IncompleteReason::Changed], None),
             "inspection incomplete: [Changed]"
         );
     }
@@ -889,6 +896,67 @@ mod tests {
         );
         assert!(f.allocation.destination.exists());
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+    }
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn an_unsupported_git_setting_is_named_with_its_file_and_the_way_out() {
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        let config = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
+            crate::inspection::fixture::git(&f.repo, &args);
+        };
+        config(&["config", "rerere.enabled", "false"]);
+        let held = invoke(&f, &["remove", "inspection"], None);
+        assert!(!held.status.success(), "{held:?}");
+        let file = f
+            .allocation
+            .identity
+            .as_ref()
+            .unwrap()
+            .common_git_dir
+            .join("config");
+        let stderr = String::from_utf8_lossy(&held.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "inspection incomplete: [UnsupportedConfig]; work does not support the Git \
+                 setting rerere.enabled in {0}; remove it from that file (for example: git \
+                 config --file {0} --unset-all rerere.enabled), then run the same command again",
+                file.display()
+            )),
+            "{held:?}"
+        );
+        config(&["config", "--unset", "rerere.enabled"]);
+        assert_eq!(
+            json(invoke(&f, &["remove", "inspection"], None))["outcome"],
+            "preview"
+        );
+    }
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_hard_linked_file_is_named_with_the_way_out() {
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        let build = f.allocation.destination.join("build");
+        std::fs::create_dir(&build).unwrap();
+        std::fs::write(build.join("a"), b"a").unwrap();
+        std::fs::hard_link(build.join("a"), build.join("b")).unwrap();
+        let held = invoke(&f, &["remove", "inspection"], None);
+        assert!(!held.status.success(), "{held:?}");
+        assert!(
+            String::from_utf8_lossy(&held.stderr).contains(&format!(
+                "inspection incomplete: [Hardlink]; the file {} has 2 hard links, and work \
+                 removes no checkout with a hard-linked file; when it is build output, \
+                 delete it or its build folder, then run the same command again",
+                build.join("a").display()
+            )),
+            "{held:?}"
+        );
+        std::fs::remove_dir_all(&build).unwrap();
+        assert_eq!(
+            json(invoke(&f, &["remove", "inspection"], None))["outcome"],
+            "preview"
+        );
     }
     /// A start whose observation of its new checkout failed: the checkout is
     /// held in its folder, at the base commit, and was never ready.

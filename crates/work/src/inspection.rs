@@ -186,6 +186,7 @@ pub struct Observation {
     canonical: Vec<u8>,
     digest: [u8; 32],
     git_version: Option<String>,
+    about: Option<String>,
 }
 impl Observation {
     pub fn coverage(&self) -> Coverage {
@@ -215,6 +216,12 @@ impl Observation {
     }
     pub fn git_version(&self) -> Option<&str> {
         self.git_version.as_deref()
+    }
+    /// What the reason of an incomplete inspection is about, and what the
+    /// caller can do, when the inspection knows: for example the Git setting
+    /// and its file. Not part of the canonical bytes or the digest.
+    pub fn about(&self) -> Option<&str> {
+        self.about.as_deref()
     }
 }
 /// Argument validation is value-free; Clap diagnostics for inspect are also
@@ -694,6 +701,11 @@ fn finish_observation(
         canonical,
         digest,
         git_version: b.git_version.clone(),
+        about: b
+            .about
+            .as_ref()
+            .filter(|(about, _)| Some(*about) == reason)
+            .map(|(_, text)| text.clone()),
     })
 }
 
@@ -1768,7 +1780,14 @@ fn absolute_gitdir(bytes: &[u8]) -> Result<PathBuf, IncompleteReason> {
     RawPath::from_bytes(&raw[1..]).map_err(|_| IncompleteReason::InvalidPath)?;
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
 }
-fn parse_config(bytes: &[u8], b: &mut Budget) -> Result<Option<ObjectFormat>, IncompleteReason> {
+/// The object format of the Git config file `file`. A setting that work does
+/// not support is named, with `file`, in the text of the refusal; its value
+/// is never shown.
+fn parse_config(
+    bytes: &[u8],
+    file: &Path,
+    b: &mut Budget,
+) -> Result<Option<ObjectFormat>, IncompleteReason> {
     if bytes.len() > 1024 * 1024 {
         return Err(IncompleteReason::ProcessBudget);
     }
@@ -1781,14 +1800,26 @@ fn parse_config(bytes: &[u8], b: &mut Budget) -> Result<Option<ObjectFormat>, In
     let mut seen = BTreeSet::new();
     let mut format = None;
     for row in nul_records(&output)? {
-        let n = row
-            .iter()
-            .position(|c| *c == b'\n')
-            .ok_or(IncompleteReason::UnsupportedConfig)?;
+        let unsupported = |b: &mut Budget, key: &[u8], what: &str| {
+            let key = String::from_utf8_lossy(key).escape_debug().to_string();
+            let file = file.display().to_string().escape_debug().to_string();
+            b.about(
+                IncompleteReason::UnsupportedConfig,
+                format!(
+                    "work does not support the Git setting {key} {what}in {file}; \
+                     remove it from that file (for example: git config --file {file} \
+                     --unset-all {key}), then run the same command again"
+                ),
+            )
+        };
+        // A setting with no `=` is listed without a newline and a value.
+        let Some(n) = row.iter().position(|c| *c == b'\n') else {
+            return Err(unsupported(b, row, "with no value "));
+        };
         let key = &row[..n];
         let value = &row[n + 1..];
         if !seen.insert(key.to_vec()) {
-            return Err(IncompleteReason::UnsupportedConfig);
+            return Err(unsupported(b, key, "more than once "));
         }
         let boolean = matches!(value, b"true" | b"false");
         let allowed = match key {
@@ -1804,20 +1835,24 @@ fn parse_config(bytes: &[u8], b: &mut Budget) -> Result<Option<ObjectFormat>, In
                 format = Some(match value {
                     b"sha1" => ObjectFormat::Sha1,
                     b"sha256" => ObjectFormat::Sha256,
-                    _ => return Err(IncompleteReason::UnsupportedConfig),
+                    _ => return Err(unsupported(b, key, "with this value ")),
                 });
                 true
             }
             b"user.name" | b"user.email" => true,
             _ => {
-                (key.starts_with(b"remote.")
+                if !((key.starts_with(b"remote.")
                     && (key.ends_with(b".url") || key.ends_with(b".fetch")))
                     || (key.starts_with(b"branch.")
-                        && (key.ends_with(b".remote") || key.ends_with(b".merge")))
+                        && (key.ends_with(b".remote") || key.ends_with(b".merge"))))
+                {
+                    return Err(unsupported(b, key, ""));
+                }
+                true
             }
         };
         if !allowed {
-            return Err(IncompleteReason::UnsupportedConfig);
+            return Err(unsupported(b, key, "with this value "));
         }
     }
     Ok(format)
@@ -2090,10 +2125,20 @@ impl GitInputs {
         common.optional(b"info/exclude", b)?;
         let config = common.required(b"config", b)?;
         let local = private.optional(b"config.worktree", b)?;
-        let format = parse_config(&config, b)?.unwrap_or(ObjectFormat::Sha1);
+        let config_file = identity.common_git_dir.join("config");
+        let format = parse_config(&config, &config_file, b)?.unwrap_or(ObjectFormat::Sha1);
         if let Some(local) = local {
-            if parse_config(&local, b)?.is_some_and(|f| f != format) {
-                return Err(IncompleteReason::UnsupportedConfig);
+            let local_file = identity.private_git_dir.join("config.worktree");
+            if parse_config(&local, &local_file, b)?.is_some_and(|f| f != format) {
+                return Err(b.about(
+                    IncompleteReason::UnsupportedConfig,
+                    format!(
+                        "work does not support a Git setting extensions.objectformat in {} \
+                         that differs from the one in {}",
+                        local_file.display().to_string().escape_debug(),
+                        config_file.display().to_string().escape_debug(),
+                    ),
+                ));
             }
         }
         let mut refs = match common.optional(b"packed-refs", b)? {
@@ -2825,6 +2870,9 @@ struct Budget {
     stopped: Option<IncompleteReason>,
     evidence: Sha256,
     git_version: Option<String>,
+    /// The last reason that names its cause, with that text. Kept only for a
+    /// refusal; never observed into the evidence.
+    about: Option<(IncompleteReason, String)>,
     #[cfg(test)]
     test_elapsed: Option<Duration>,
     #[cfg(test)]
@@ -2844,6 +2892,7 @@ impl Budget {
             stopped: None,
             evidence: Sha256::new(),
             git_version: None,
+            about: None,
             #[cfg(test)]
             test_elapsed: None,
             #[cfg(test)]
@@ -2858,6 +2907,11 @@ impl Budget {
     fn fail<T>(&mut self, reason: IncompleteReason) -> Result<T, IncompleteReason> {
         self.stopped = Some(reason);
         Err(reason)
+    }
+    /// Name the cause of `reason` for the text of a refusal, and return it.
+    fn about(&mut self, reason: IncompleteReason, text: String) -> IncompleteReason {
+        self.about = Some((reason, text));
+        reason
     }
     fn elapsed(&self) -> Duration {
         let elapsed = self.start.elapsed();
@@ -4484,6 +4538,7 @@ mod filesystem {
         Ok(out)
     }
     struct Walker<'a, H> {
+        root: &'a Path,
         b: &'a mut Budget,
         hooks: &'a mut H,
         proc: TrustedProc,
@@ -4513,6 +4568,7 @@ mod filesystem {
         b.entry()?;
         b.output(256)?;
         let mut w = Walker {
+            root: path,
             b,
             hooks,
             proc,
@@ -4554,6 +4610,20 @@ mod filesystem {
         })
     }
     impl<H: Boundary> Walker<'_, H> {
+        /// Name the hard-linked file `path` of the checkout, and the way out.
+        fn hardlink(&mut self, path: &[u8], identity: &Identity) -> IncompleteReason {
+            let file = self.root.join(std::ffi::OsStr::from_bytes(path));
+            self.b.about(
+                IncompleteReason::Hardlink,
+                format!(
+                    "the file {} has {} hard links, and work removes no checkout \
+                     with a hard-linked file; when it is build output, delete it or \
+                     its build folder, then run the same command again",
+                    file.display().to_string().escape_debug(),
+                    identity.links,
+                ),
+            )
+        }
         fn check_held(&mut self, index: usize) -> Result<(), IncompleteReason> {
             let held = &self.held[index];
             equal(&held.identity, &stat(&held.fd, self.b)?)?;
@@ -4603,6 +4673,9 @@ mod filesystem {
                     let result = regular(&identity);
                     #[cfg(test)]
                     let result = result.inspect_err(|reason| self.hooks.rejected(&path, *reason));
+                    if result == Err(IncompleteReason::Hardlink) {
+                        return Err(self.hardlink(&path, &identity));
+                    }
                     result?;
                 }
                 if identity.device != self.held[0].identity.device {
@@ -4674,6 +4747,9 @@ mod filesystem {
                     let result = regular(&identity);
                     #[cfg(test)]
                     let result = result.inspect_err(|reason| self.hooks.rejected(&path, *reason));
+                    if result == Err(IncompleteReason::Hardlink) {
+                        return Err(self.hardlink(&path, &identity));
+                    }
                     result?;
                 }
                 if identity.device != self.held[0].identity.device {
