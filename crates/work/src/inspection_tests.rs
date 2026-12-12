@@ -9,7 +9,7 @@ fn native_command_envelopes_are_exact_and_unknown_argv_stays_conservative() {
         (vec!["rev-parse", "--verify", "HEAD"], 10),
         (vec!["ls-files", "--stage", "-z"], 10),
         (vec!["ls-files", "-v", "-z"], 10),
-        (vec!["worktree", "list", "--porcelain", "-z"], 30),
+        (vec!["worktree", "list", "--porcelain", "-z"], 10),
         (
             vec!["ls-tree", "-r", "-z", "--full-tree", head.as_str()],
             110,
@@ -54,10 +54,6 @@ fn native_command_envelopes_are_exact_and_unknown_argv_stays_conservative() {
         );
     }
     assert!(native_command_reservation(&["future-command"], u64::MAX, 1, 2).is_err());
-    assert!(
-        native_command_reservation(&["worktree", "list", "--porcelain", "-z"], u64::MAX, 0, 2)
-            .is_err()
-    );
     assert!(native_command_reservation(&["cat-file", "--batch"], u64::MAX, 1, 2).is_err());
 }
 
@@ -132,10 +128,10 @@ fn a_git_command_over_the_read_budget_is_named_with_what_it_reserves() {
     assert_eq!(reason, IncompleteReason::ReadBudget);
     assert!(
         text.starts_with(&format!(
-            "git rev-parse --show-object-format reserves {charge} bytes, from the size of the \
-             repository's Git folder ({charge} bytes of objects, refs and admin files) and of \
-             the checkout's files ({} bytes); the inspection's read budget is \
-             {MAX_CHARGED_BYTES} bytes",
+            "git rev-parse --show-object-format reserves {charge} bytes, so that the \
+             inspection's Git commands are charged once for the size of the repository's Git \
+             folder ({charge} bytes of objects, refs and admin files) and of the checkout's \
+             files ({} bytes); the inspection's read budget is {MAX_CHARGED_BYTES} bytes",
             inputs.checkout_bytes
         )),
         "{text}"
@@ -149,55 +145,31 @@ fn a_git_command_over_the_read_budget_is_named_with_what_it_reserves() {
 }
 
 #[test]
-fn worktree_registrations_of_missing_folders_are_the_way_out_of_the_read_budget() {
+fn the_git_commands_of_both_collections_share_one_reservation() {
     let mut f = fixture::ManagedFixture::new("sha1", "2");
+    // Registrations, a missing one too, add nothing to the reservation.
     let gone = f.sibling();
     fs::remove_dir_all(&gone).unwrap();
+    fs::write(f.path(b"untracked"), b"untracked\n").unwrap();
     let (context, census, inputs) = native_inputs(&mut f);
     let metadata = inputs
-        .native_command_read_reservation(&["rev-parse", "--verify", "HEAD"])
+        .native_command_read_reservation(&["worktree", "list", "--porcelain", "-z"])
         .unwrap();
+    let envelope = inputs
+        .native_command_read_reservation(&["cat-file", "--batch"])
+        .unwrap();
+    assert_eq!(envelope, metadata + inputs.checkout_bytes);
     let mut b = Budget::new();
-    // The two rev-parse queries before the listing and their few bytes of
-    // output fit; the listing, three times the metadata, does not.
-    b.counters.charged_read_bytes = MAX_CHARGED_BYTES - metadata * 3;
+    GitProof::observe(&context, &census, &inputs, &mut b).unwrap();
+    assert_eq!(b.counters.native_input_reserved_bytes, envelope);
+    let before = b.counters.charged_read_bytes;
+    GitProof::observe(&context, &census, &inputs, &mut b).unwrap();
+    assert_eq!(b.counters.native_input_reserved_bytes, envelope);
+    // The second collection pays only for the output of its commands.
     assert_eq!(
-        GitProof::observe(&context, &census, &inputs, &mut b).err(),
-        Some(IncompleteReason::ReadBudget)
+        b.counters.charged_read_bytes - before,
+        b.counters.observed_process_bytes / 2
     );
-    let (reason, text) = b.about.unwrap();
-    assert_eq!(reason, IncompleteReason::ReadBudget);
-    let identity = context.allocation.identity.as_ref().unwrap();
-    let main = identity.common_git_dir.parent().unwrap().display();
-    assert!(
-        text.starts_with(&format!(
-            "git worktree list --porcelain -z reserves {} bytes: the size of the repository's \
-             Git folder ({metadata} bytes of objects, refs and admin files) once, and once \
-             more for each of its 3 worktree registrations; the inspection's read budget",
-            metadata * 4
-        )),
-        "{text}"
-    );
-    let way_out = format!(
-        "; 1 of the repository's 3 worktree registrations name folders that no longer exist, \
-         and git worktree list is charged the Git folder for each: look at them with git -C \
-         {main} worktree list, remove them with git -C {main} worktree prune, then run the \
-         same command again"
-    );
-    assert!(text.ends_with(&way_out), "{text}");
-    // Another command that does not fit gives the same way out.
-    let mut b = Budget::new();
-    b.counters.charged_read_bytes = MAX_CHARGED_BYTES - metadata + 1;
-    assert_eq!(
-        GitProof::observe(&context, &census, &inputs, &mut b).err(),
-        Some(IncompleteReason::ReadBudget)
-    );
-    let (_, text) = b.about.unwrap();
-    assert!(
-        text.starts_with("git rev-parse --show-object-format reserves"),
-        "{text}"
-    );
-    assert!(text.ends_with(&way_out), "{text}");
 }
 
 #[test]
