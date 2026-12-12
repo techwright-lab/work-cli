@@ -84,6 +84,111 @@ fn exhausted_native_input_stops_before_child_and_repeats_remain_charged() {
 }
 
 #[test]
+fn an_exhausted_read_budget_says_what_used_it() {
+    let mut b = Budget::new();
+    b.counters.charged_read_bytes = MAX_CHARGED_BYTES - 5;
+    b.counters.observed_file_bytes = 7;
+    b.counters.native_input_reserved_bytes = 11;
+    assert_eq!(b.reserve(6), Err(IncompleteReason::ReadBudget));
+    assert_eq!(
+        b.about,
+        Some((
+            IncompleteReason::ReadBudget,
+            format!(
+                "the inspection's read budget is {MAX_CHARGED_BYTES} bytes, and {} were used \
+                 (7 by the files that it read, 11 reserved for its Git commands, {} by the \
+                 rest) when it needed 6 more",
+                MAX_CHARGED_BYTES - 5,
+                MAX_CHARGED_BYTES - 5 - 18,
+            )
+        ))
+    );
+}
+
+/// The native Git inputs of `f`'s checkout, with the budget that captured them.
+fn native_inputs(f: &mut fixture::ManagedFixture) -> (Context, filesystem::Census, GitInputs) {
+    let mut b = Budget::new();
+    let context = snapshot(&mut f.store, f.allocation.checkout, &mut b).unwrap();
+    let path = &context.allocation.identity.as_ref().unwrap().path;
+    let census = filesystem::walk(path, &mut b, &mut SystemBoundary).unwrap();
+    let inputs = GitInputs::capture(&context, &census, &mut b).unwrap();
+    (context, census, inputs)
+}
+
+#[test]
+fn a_git_command_over_the_read_budget_is_named_with_what_it_reserves() {
+    let mut f = fixture::ManagedFixture::new("sha1", "2");
+    let (context, census, inputs) = native_inputs(&mut f);
+    let args = ["rev-parse", "--show-object-format"];
+    let charge = inputs.native_command_read_reservation(&args).unwrap();
+    let mut b = Budget::new();
+    b.counters.charged_read_bytes = MAX_CHARGED_BYTES - charge + 1;
+    assert_eq!(
+        GitProof::observe(&context, &census, &inputs, &mut b).err(),
+        Some(IncompleteReason::ReadBudget)
+    );
+    assert_eq!(b.counters.child_launches, 0);
+    let (reason, text) = b.about.unwrap();
+    assert_eq!(reason, IncompleteReason::ReadBudget);
+    assert!(
+        text.starts_with(&format!(
+            "git rev-parse --show-object-format reserves {charge} bytes, from the size of the \
+             repository's Git folder ({charge} bytes of objects, refs and admin files) and of \
+             the checkout's files ({} bytes); the inspection's read budget is \
+             {MAX_CHARGED_BYTES} bytes",
+            inputs.checkout_bytes
+        )),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!(
+            "when it needed {charge} more; the same command stops again until they are smaller"
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn worktree_registrations_of_missing_folders_are_the_way_out_of_the_read_budget() {
+    let mut f = fixture::ManagedFixture::new("sha1", "2");
+    let gone = f.sibling();
+    fs::remove_dir_all(&gone).unwrap();
+    let (context, census, inputs) = native_inputs(&mut f);
+    let metadata = inputs
+        .native_command_read_reservation(&["rev-parse", "--verify", "HEAD"])
+        .unwrap();
+    let mut b = Budget::new();
+    // The two rev-parse queries before the listing and their few bytes of
+    // output fit; the listing, three times the metadata, does not.
+    b.counters.charged_read_bytes = MAX_CHARGED_BYTES - metadata * 3;
+    assert_eq!(
+        GitProof::observe(&context, &census, &inputs, &mut b).err(),
+        Some(IncompleteReason::ReadBudget)
+    );
+    let (reason, text) = b.about.unwrap();
+    assert_eq!(reason, IncompleteReason::ReadBudget);
+    let identity = context.allocation.identity.as_ref().unwrap();
+    let main = identity.common_git_dir.parent().unwrap().display();
+    assert!(
+        text.starts_with(&format!(
+            "git worktree list --porcelain -z reserves {} bytes: the size of the repository's \
+             Git folder ({metadata} bytes of objects, refs and admin files) once, and once \
+             more for each of its 3 worktree registrations; the inspection's read budget",
+            metadata * 4
+        )),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!(
+            "; 1 of them name folders that no longer exist: look at them with git -C {main} \
+             worktree list, remove them with git -C {main} worktree prune, then run the same \
+             command again"
+        )),
+        "{text}"
+    );
+}
+
+#[test]
 fn sha1_index_and_blob_known_vectors() {
     for (input, expected) in [
         (b"".as_slice(), "da39a3ee5e6b4b0d3255bfef95601890afd80709"),

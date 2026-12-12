@@ -2308,6 +2308,42 @@ impl GitInputs {
             self.registrations.len(),
         )
     }
+    /// The refusal text when the reservation `charge` of the command `args`
+    /// does not fit in the read budget, of which `used` tells the use.
+    fn read_budget_about(&self, args: &[&str], charge: u64, used: &str) -> String {
+        let metadata =
+            self.common.read_size() + self.private.read_size() + self.checkout.read_size();
+        let command = args.join(" ");
+        if args != ["worktree", "list", "--porcelain", "-z"] {
+            return format!(
+                "git {command} reserves {charge} bytes, from the size of the repository's Git \
+                 folder ({metadata} bytes of objects, refs and admin files) and of the \
+                 checkout's files ({} bytes); {used}; the same command stops again until \
+                 they are smaller",
+                self.checkout_bytes,
+            );
+        }
+        let registrations = self.registrations.len();
+        let main = Path::new(std::ffi::OsStr::from_bytes(&self.registrations[0].path));
+        let main = main.display().to_string().escape_debug().to_string();
+        let missing = self.registrations.iter().filter(|r| r.missing).count();
+        let way_out = if missing > 0 {
+            format!(
+                "{missing} of them name folders that no longer exist: look at them with \
+                 git -C {main} worktree list, remove them with git -C {main} worktree prune, \
+                 then run the same command again"
+            )
+        } else {
+            "each checkout of the repository adds to it: remove the checkouts that are done, \
+             then run the same command again"
+                .to_owned()
+        };
+        format!(
+            "git {command} reserves {charge} bytes: the size of the repository's Git folder \
+             ({metadata} bytes of objects, refs and admin files) once, and once more for each \
+             of its {registrations} worktree registrations; {used}; {way_out}"
+        )
+    }
     fn fingerprint(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for bytes in [
@@ -2529,7 +2565,13 @@ impl GitProof {
             // before dispatch. This is NOT measured or kernel-bounded Git I/O;
             // repeated collections/commands still pay independently.
             let charge = inputs.native_command_read_reservation(args)?;
-            b.reserve(charge)?;
+            if let Err(reason) = b.reserve(charge) {
+                if let Some((IncompleteReason::ReadBudget, used)) = b.about.take() {
+                    let text = inputs.read_budget_about(args, charge, &used);
+                    b.about(IncompleteReason::ReadBudget, text);
+                }
+                return Err(reason);
+            }
             b.counters.native_input_reserved_bytes += charge;
             let result = git(Some(path), args, input, b)?;
             if result.code != 0 && !(ignore_exit && result.code == 1) {
@@ -2989,14 +3031,31 @@ impl Budget {
     }
     fn reserve(&mut self, bytes: u64) -> Result<(), IncompleteReason> {
         self.check()?;
-        let Some(n) = self.counters.charged_read_bytes.checked_add(bytes) else {
-            return self.fail(IncompleteReason::ReadBudget);
-        };
-        if n > MAX_CHARGED_BYTES {
-            return self.fail(IncompleteReason::ReadBudget);
+        match self.counters.charged_read_bytes.checked_add(bytes) {
+            Some(n) if n <= MAX_CHARGED_BYTES => {
+                self.counters.charged_read_bytes = n;
+                Ok(())
+            }
+            _ => {
+                let used = self.read_budget_used(bytes);
+                self.about(IncompleteReason::ReadBudget, used);
+                self.fail(IncompleteReason::ReadBudget)
+            }
         }
-        self.counters.charged_read_bytes = n;
-        Ok(())
+    }
+    /// What used the read budget when `bytes` more did not fit.
+    fn read_budget_used(&self, bytes: u64) -> String {
+        let c = &self.counters;
+        let rest = c
+            .charged_read_bytes
+            .saturating_sub(c.observed_file_bytes)
+            .saturating_sub(c.native_input_reserved_bytes);
+        format!(
+            "the inspection's read budget is {MAX_CHARGED_BYTES} bytes, and {} were used \
+             ({} by the files that it read, {} reserved for its Git commands, {rest} by the \
+             rest) when it needed {bytes} more",
+            c.charged_read_bytes, c.observed_file_bytes, c.native_input_reserved_bytes,
+        )
     }
     fn directory_refill(&mut self) -> Result<(), IncompleteReason> {
         self.reserve(DIRECTORY_BUFFER_BYTES as u64)?;
