@@ -2897,7 +2897,10 @@ const MAX_ENTRIES: u64 = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_CHARGED_BYTES: u64 = 128 * 1024 * 1024;
+// A clean checkout of work-cli itself, with eight sibling checkouts, charges
+// about 814 MB: each Git command of both collections is charged the whole
+// object store, and some the checkout's 28 MB of files too.
+const MAX_CHARGED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const TERMINAL_RESERVE: u64 = 16 * 1024;
 const DIRECTORY_BUFFER_BYTES: usize = 8192;
