@@ -2313,43 +2313,14 @@ impl GitInputs {
     fn read_budget_about(&self, args: &[&str], charge: u64, used: &str) -> String {
         let metadata =
             self.common.read_size() + self.private.read_size() + self.checkout.read_size();
-        let command = args.join(" ");
-        let registrations = self.registrations.len();
-        let listing = args == ["worktree", "list", "--porcelain", "-z"];
-        let reserves = if listing {
-            format!(
-                "git {command} reserves {charge} bytes: the size of the repository's Git folder \
-                 ({metadata} bytes of objects, refs and admin files) once, and once more for \
-                 each of its {registrations} worktree registrations"
-            )
-        } else {
-            format!(
-                "git {command} reserves {charge} bytes, from the size of the repository's Git \
-                 folder ({metadata} bytes of objects, refs and admin files) and of the \
-                 checkout's files ({} bytes)",
-                self.checkout_bytes,
-            )
-        };
-        let main = Path::new(std::ffi::OsStr::from_bytes(&self.registrations[0].path));
-        let main = main.display().to_string().escape_debug().to_string();
-        let missing = self.registrations.iter().filter(|r| r.missing).count();
-        // Each registration adds the Git folder to the listing's reservation,
-        // whichever command is the one that no longer fits.
-        let way_out = if missing > 0 {
-            format!(
-                "{missing} of the repository's {registrations} worktree registrations name \
-                 folders that no longer exist, and git worktree list is charged the Git folder \
-                 for each: look at them with git -C {main} worktree list, remove them with \
-                 git -C {main} worktree prune, then run the same command again"
-            )
-        } else if listing {
-            "each checkout of the repository adds to it: remove the checkouts that are done, \
-             then run the same command again"
-                .to_owned()
-        } else {
-            "the same command stops again until they are smaller".to_owned()
-        };
-        format!("{reserves}; {used}; {way_out}")
+        format!(
+            "git {} reserves {charge} bytes, so that the inspection's Git commands are charged \
+             once for the size of the repository's Git folder ({metadata} bytes of objects, \
+             refs and admin files) and of the checkout's files ({} bytes); {used}; the same \
+             command stops again until they are smaller",
+            args.join(" "),
+            self.checkout_bytes,
+        )
     }
     fn fingerprint(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -2499,10 +2470,12 @@ fn check_status(
     }
     Ok(())
 }
-/// Explicit, private command envelopes under git_command's sanitized config.
-/// Metadata queries do not scan checkout payloads. Only worktree listing scans
-/// registration endpoints. Object/status/ignore queries retain the entire store
-/// AND payload envelope. New/unrecognized argv keeps the original full repeated
+/// Explicit, private command envelopes under git_command's sanitized config:
+/// what one command may read. Metadata queries, worktree listing included, do
+/// not scan checkout payloads; the listing reads each registration's admin
+/// files, which are in the common store, and not the store once per
+/// registration. Object/status/ignore queries retain the entire store AND
+/// payload envelope. New/unrecognized argv keeps the original full repeated
 /// envelope; matching a command prefix is deliberately insufficient.
 fn native_command_reservation(
     args: &[&str],
@@ -2522,8 +2495,8 @@ fn native_command_reservation(
         ["rev-parse", "--show-object-format"]
         | ["rev-parse", "--verify", "HEAD"]
         | ["ls-files", "--stage", "-z"]
-        | ["ls-files", "-v", "-z"] => Ok(metadata),
-        ["worktree", "list", "--porcelain", "-z"] => repeated(metadata),
+        | ["ls-files", "-v", "-z"]
+        | ["worktree", "list", "--porcelain", "-z"] => Ok(metadata),
         ["ls-tree", "-r", "-z", "--full-tree", head]
             if matches!(head.len(), 40 | 64)
                 && head
@@ -2569,9 +2542,11 @@ impl GitProof {
                            b: &mut Budget|
          -> Result<Vec<u8>, IncompleteReason> {
             // Reserve the exact private command's conservative input envelope
-            // before dispatch. This is NOT measured or kernel-bounded Git I/O;
-            // repeated collections/commands still pay independently.
-            let charge = inputs.native_command_read_reservation(args)?;
+            // before dispatch. This is NOT measured or kernel-bounded Git I/O.
+            // The commands of both collections share one reservation: each
+            // pays only what its envelope adds to the largest one so far.
+            let envelope = inputs.native_command_read_reservation(args)?;
+            let charge = envelope.saturating_sub(b.native_envelope);
             if let Err(reason) = b.reserve(charge) {
                 if let Some((IncompleteReason::ReadBudget, used)) = b.about.take() {
                     let text = inputs.read_budget_about(args, charge, &used);
@@ -2579,6 +2554,7 @@ impl GitProof {
                 }
                 return Err(reason);
             }
+            b.native_envelope = b.native_envelope.max(envelope);
             b.counters.native_input_reserved_bytes += charge;
             let result = git(Some(path), args, input, b)?;
             if result.code != 0 && !(ignore_exit && result.code == 1) {
@@ -2904,10 +2880,16 @@ const MAX_ENTRIES: u64 = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-// A clean checkout of work-cli itself, with eight sibling checkouts, charges
-// about 814 MB: each Git command of both collections is charged the whole
-// object store, and some the checkout's 28 MB of files too.
-const MAX_CHARGED_BYTES: u64 = 1024 * 1024 * 1024;
+// A clean checkout the size of work-cli (27.5 MB of files, a 7.7 MB Git
+// folder) at full capacity, eight checkouts of its repository, is charged
+// 180.5 MB (tests/inspection.rs): both collections read the files and the
+// Git folder, Git's output gives the files once more in each, and the Git
+// commands share one reservation of both. Each MB that the Git folder grows
+// adds about 3 MB, each MB of tracked files about 5 MB. The budget is twice
+// that charge, rounded up to a multiple of the 128 MiB of the first budget:
+// it leaves room for another jump like work-cli's vendored SQLite (about
+// 125 MB of charge) and for about 2.5 years of its growth since then.
+const MAX_CHARGED_BYTES: u64 = 384 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const TERMINAL_RESERVE: u64 = 16 * 1024;
 const DIRECTORY_BUFFER_BYTES: usize = 8192;
@@ -2922,6 +2904,11 @@ struct Budget {
     stopped: Option<IncompleteReason>,
     evidence: Sha256,
     git_version: Option<String>,
+    /// The largest input envelope reserved so far for the Git commands of
+    /// GitProof. A budget inspects one checkout, whose Git folder and files
+    /// are rechecked unchanged at the end, so its commands are charged for
+    /// them once and not once per command.
+    native_envelope: u64,
     /// The last reason that names its cause, with that text. Kept only for a
     /// refusal; never observed into the evidence.
     about: Option<(IncompleteReason, String)>,
@@ -2944,6 +2931,7 @@ impl Budget {
             stopped: None,
             evidence: Sha256::new(),
             git_version: None,
+            native_envelope: 0,
             about: None,
             #[cfg(test)]
             test_elapsed: None,

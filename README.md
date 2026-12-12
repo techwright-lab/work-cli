@@ -121,14 +121,24 @@ CI tests Git 2.55.0 and 2.56.0. Other versions are accepted, but they are not
 claimed as tested. Version admission never substitutes for fresh repository,
 object, preservation and removal safety checks.
 
-Inspection keeps a 1 GiB aggregate read-accounting allowance. Exact internal
-metadata queries reserve retained administration/object-store bytes, without
-charging checkout payload they do not scan. Object/status/ignore queries still
-reserve administration plus payload; worktree listing retains repeated
-registration charges. Unknown argv keeps the full repeated envelope. Commands
-and repeated observations are charged independently; these conservative input
-estimates are not measurements or kernel-enforced limits on Git's actual I/O.
-Large repositories can still hold at the existing file/read/output/deadline limits.
+Inspection keeps a 384 MiB aggregate read-accounting allowance. Exact internal
+metadata queries, worktree listing included, reserve retained
+administration/object-store bytes, without charging checkout payload they do
+not scan. Object/status/ignore queries reserve administration plus payload.
+The Git commands of both collections share one reservation: each pays only what
+its envelope adds to the largest one so far, so an inspection charges the Git
+folder and the checkout's files once, not once per command. Unknown argv keeps
+the full repeated envelope. These conservative input estimates are not
+measurements or kernel-enforced limits on Git's actual I/O.
+
+The allowance comes from a test: a clean checkout the size of work-cli (27.5 MB
+of files, a 7.7 MB Git folder), with eight checkouts of its repository, is
+charged 180.5 MB. Each MB that the Git folder grows adds about 3 MB to the
+charge, and each MB of tracked files about 5 MB. The allowance is twice that
+charge, rounded up to a multiple of 128 MiB: it leaves room for one more jump
+like work-cli's vendored SQLite and for about 2.5 years of work-cli's growth since
+then. Large repositories can still hold at the existing
+file/read/output/deadline limits.
 The packaged binary requires glibc 2.36 or newer. Git is a separate prerequisite.
 Tagged releases publish the qualified x86_64 executable, its full bundle and their
 checksums. Smoke tests prove both contain identical binary bytes. Native x86_64
