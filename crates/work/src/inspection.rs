@@ -2880,10 +2880,16 @@ const MAX_ENTRIES: u64 = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-// A clean checkout of work-cli itself, with eight sibling checkouts, charges
-// about 814 MB: each Git command of both collections is charged the whole
-// object store, and some the checkout's 28 MB of files too.
-const MAX_CHARGED_BYTES: u64 = 1024 * 1024 * 1024;
+// A clean checkout the size of work-cli (27.5 MB of files, a 7.7 MB Git
+// folder) at full capacity, eight checkouts of its repository, is charged
+// 180.5 MB (tests/inspection.rs): both collections read the files and the
+// Git folder, Git's output gives the files once more in each, and the Git
+// commands share one reservation of both. Each MB that the Git folder grows
+// adds about 3 MB, each MB of tracked files about 5 MB. The budget is twice
+// that charge, rounded up to a multiple of the 128 MiB of the first budget:
+// it leaves room for another jump like work-cli's vendored SQLite (about
+// 125 MB of charge) and for about 2.5 years of its growth since then.
+const MAX_CHARGED_BYTES: u64 = 384 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 const TERMINAL_RESERVE: u64 = 16 * 1024;
 const DIRECTORY_BUFFER_BYTES: usize = 8192;

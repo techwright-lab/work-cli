@@ -459,19 +459,35 @@ fn a_checkout_the_size_of_work_cli_at_full_capacity_charges_its_git_folder_once(
     print_charge("work-cli size, full capacity", &f, &first);
     let git_folder = tree_bytes(f.common());
     let files = tree_bytes(&f.allocation.destination);
-    assert_eq!(first.coverage(), Coverage::Complete, "{:?}", first.reasons());
+    assert_eq!(
+        first.coverage(),
+        Coverage::Complete,
+        "{:?}",
+        first.reasons()
+    );
     assert!(first.findings().is_empty());
 
     // The base grows: 2 MB of history that the checkout does not hold.
     let history = f.repo.join("history");
     fs::write(&history, noise(&mut state, 2_000_000)).unwrap();
     fixture::git(&f.repo, &["add".as_ref(), "history".as_ref()]);
-    fixture::git(&f.repo, &["commit".as_ref(), "-m".as_ref(), "grow".as_ref()]);
+    fixture::git(
+        &f.repo,
+        &["commit".as_ref(), "-m".as_ref(), "grow".as_ref()],
+    );
     fixture::git(&f.repo, &["rm".as_ref(), "-q".as_ref(), "history".as_ref()]);
-    fixture::git(&f.repo, &["commit".as_ref(), "-m".as_ref(), "shrink".as_ref()]);
+    fixture::git(
+        &f.repo,
+        &["commit".as_ref(), "-m".as_ref(), "shrink".as_ref()],
+    );
     let grown = f.inspect(&empty());
     print_charge("Git folder 2 MB larger", &f, &grown);
-    assert_eq!(grown.coverage(), Coverage::Complete, "{:?}", grown.reasons());
+    assert_eq!(
+        grown.coverage(),
+        Coverage::Complete,
+        "{:?}",
+        grown.reasons()
+    );
     let growth = tree_bytes(f.common()) - git_folder;
     let charge = grown.counters().charged_read_bytes - first.counters().charged_read_bytes;
     println!(
