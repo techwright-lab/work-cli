@@ -178,14 +178,26 @@ fn worktree_registrations_of_missing_folders_are_the_way_out_of_the_read_budget(
         )),
         "{text}"
     );
+    let way_out = format!(
+        "; 1 of the repository's 3 worktree registrations name folders that no longer exist, \
+         and git worktree list is charged the Git folder for each: look at them with git -C \
+         {main} worktree list, remove them with git -C {main} worktree prune, then run the \
+         same command again"
+    );
+    assert!(text.ends_with(&way_out), "{text}");
+    // Another command that does not fit gives the same way out.
+    let mut b = Budget::new();
+    b.counters.charged_read_bytes = MAX_CHARGED_BYTES - metadata + 1;
+    assert_eq!(
+        GitProof::observe(&context, &census, &inputs, &mut b).err(),
+        Some(IncompleteReason::ReadBudget)
+    );
+    let (_, text) = b.about.unwrap();
     assert!(
-        text.ends_with(&format!(
-            "; 1 of them name folders that no longer exist: look at them with git -C {main} \
-             worktree list, remove them with git -C {main} worktree prune, then run the same \
-             command again"
-        )),
+        text.starts_with("git rev-parse --show-object-format reserves"),
         "{text}"
     );
+    assert!(text.ends_with(&way_out), "{text}");
 }
 
 #[test]

@@ -2314,35 +2314,42 @@ impl GitInputs {
         let metadata =
             self.common.read_size() + self.private.read_size() + self.checkout.read_size();
         let command = args.join(" ");
-        if args != ["worktree", "list", "--porcelain", "-z"] {
-            return format!(
+        let registrations = self.registrations.len();
+        let listing = args == ["worktree", "list", "--porcelain", "-z"];
+        let reserves = if listing {
+            format!(
+                "git {command} reserves {charge} bytes: the size of the repository's Git folder \
+                 ({metadata} bytes of objects, refs and admin files) once, and once more for \
+                 each of its {registrations} worktree registrations"
+            )
+        } else {
+            format!(
                 "git {command} reserves {charge} bytes, from the size of the repository's Git \
                  folder ({metadata} bytes of objects, refs and admin files) and of the \
-                 checkout's files ({} bytes); {used}; the same command stops again until \
-                 they are smaller",
+                 checkout's files ({} bytes)",
                 self.checkout_bytes,
-            );
-        }
-        let registrations = self.registrations.len();
+            )
+        };
         let main = Path::new(std::ffi::OsStr::from_bytes(&self.registrations[0].path));
         let main = main.display().to_string().escape_debug().to_string();
         let missing = self.registrations.iter().filter(|r| r.missing).count();
+        // Each registration adds the Git folder to the listing's reservation,
+        // whichever command is the one that no longer fits.
         let way_out = if missing > 0 {
             format!(
-                "{missing} of them name folders that no longer exist: look at them with \
-                 git -C {main} worktree list, remove them with git -C {main} worktree prune, \
-                 then run the same command again"
+                "{missing} of the repository's {registrations} worktree registrations name \
+                 folders that no longer exist, and git worktree list is charged the Git folder \
+                 for each: look at them with git -C {main} worktree list, remove them with \
+                 git -C {main} worktree prune, then run the same command again"
             )
-        } else {
+        } else if listing {
             "each checkout of the repository adds to it: remove the checkouts that are done, \
              then run the same command again"
                 .to_owned()
+        } else {
+            "the same command stops again until they are smaller".to_owned()
         };
-        format!(
-            "git {command} reserves {charge} bytes: the size of the repository's Git folder \
-             ({metadata} bytes of objects, refs and admin files) once, and once more for each \
-             of its {registrations} worktree registrations; {used}; {way_out}"
-        )
+        format!("{reserves}; {used}; {way_out}")
     }
     fn fingerprint(&self) -> Vec<u8> {
         let mut out = Vec::new();
