@@ -1744,8 +1744,10 @@ fn administrative(
         ] {
             checked(m.absent(&joined(prefix, name), b))?;
         }
-        if let Some(bytes) = checked(m.optional(&joined(prefix, b"config.worktree"), b))? {
-            if checked(parse_config(&bytes, b))?.is_some_and(|f| f != format) {
+        let file = joined(prefix, b"config.worktree");
+        if let Some(bytes) = checked(m.optional(&file, b))? {
+            let file = Path::new(std::ffi::OsStr::from_bytes(&file));
+            if checked(parse_config(&bytes, file, b))?.is_some_and(|f| f != format) {
                 return Err("admin_config_unknown");
             }
         }

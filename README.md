@@ -121,7 +121,7 @@ CI tests Git 2.55.0 and 2.56.0. Other versions are accepted, but they are not
 claimed as tested. Version admission never substitutes for fresh repository,
 object, preservation and removal safety checks.
 
-Inspection keeps a 128 MiB aggregate read-accounting allowance. Exact internal
+Inspection keeps a 1 GiB aggregate read-accounting allowance. Exact internal
 metadata queries reserve retained administration/object-store bytes, without
 charging checkout payload they do not scan. Object/status/ignore queries still
 reserve administration plus payload; worktree listing retains repeated

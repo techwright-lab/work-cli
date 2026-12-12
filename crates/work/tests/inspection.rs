@@ -340,7 +340,7 @@ fn auxiliary_pack_metadata_refuses_unsafe_or_unknown_inputs() {
 fn modest_tracked_payload_fits_read_budget_without_hiding_changes() {
     let mut f = fixture::ManagedFixture::new("sha1", "2");
     // Four MiB reproduces the real host checkout's failure with one file,
-    // well below the unchanged 16 MiB file and 128 MiB invocation limits.
+    // well below the unchanged 16 MiB file and the invocation limit.
     let path = f.path(b"payload");
     let mut bytes = vec![b'a'; 4 * 1024 * 1024];
     fs::write(&path, &bytes).unwrap();
@@ -355,7 +355,7 @@ fn modest_tracked_payload_fits_read_budget_without_hiding_changes() {
         observation.counters()
     );
     assert!(observation.findings().is_empty());
-    assert!(observation.counters().charged_read_bytes <= 128 * 1024 * 1024);
+    assert!(observation.counters().charged_read_bytes <= 1024 * 1024 * 1024);
     bytes[0] = b'b';
     fs::write(&path, &bytes).unwrap();
     let changed = f.inspect(&empty());
@@ -370,6 +370,41 @@ fn modest_tracked_payload_fits_read_budget_without_hiding_changes() {
         .iter()
         .any(|finding| finding.path().as_bytes() == b"payload"));
     assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn a_checkout_the_size_of_work_cli_fits_read_budget() {
+    let mut f = fixture::ManagedFixture::new("sha1", "2");
+    // work-cli tracks two vendored sqlite3.c files of about 9.5 MB each.
+    // Bytes that do not compress keep the object store as large as them.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for name in ["sqlite3.c", "sqlcipher.c"] {
+        let bytes: Vec<u8> = (0..9_500_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        fs::write(f.path(name.as_bytes()), bytes).unwrap();
+        f.git(&["add".as_ref(), name.as_ref()]);
+    }
+    f.git(&[
+        "commit".as_ref(),
+        "-m".as_ref(),
+        "vendored payload".as_ref(),
+    ]);
+    let observation = f.inspect(&empty());
+    assert_eq!(
+        observation.coverage(),
+        Coverage::Complete,
+        "{:?}; {:?}",
+        observation.reasons(),
+        observation.counters()
+    );
+    assert!(observation.findings().is_empty());
+    assert!(observation.counters().charged_read_bytes > 128 * 1024 * 1024);
 }
 
 #[test]
