@@ -372,39 +372,122 @@ fn modest_tracked_payload_fits_read_budget_without_hiding_changes() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
-#[test]
-fn a_checkout_the_size_of_work_cli_fits_read_budget() {
-    let mut f = fixture::ManagedFixture::new("sha1", "2");
-    // work-cli tracks two vendored sqlite3.c files of about 9.5 MB each.
-    // Bytes that do not compress keep the object store as large as them.
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    for name in ["sqlite3.c", "sqlcipher.c"] {
-        let bytes: Vec<u8> = (0..9_500_000)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as u8
-            })
-            .collect();
-        fs::write(f.path(name.as_bytes()), bytes).unwrap();
-        f.git(&["add".as_ref(), name.as_ref()]);
+/// `count` bytes that do not compress, so that Git stores as many.
+fn noise(state: &mut u64, count: usize) -> Vec<u8> {
+    (0..count)
+        .map(|_| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state as u8
+        })
+        .collect()
+}
+
+/// The bytes of the files under `path`, the way `du -b` counts them.
+fn tree_bytes(path: &std::path::Path) -> u64 {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    if !metadata.is_dir() {
+        return metadata.len();
     }
-    f.git(&[
-        "commit".as_ref(),
-        "-m".as_ref(),
-        "vendored payload".as_ref(),
-    ]);
-    let observation = f.inspect(&empty());
-    assert_eq!(
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| tree_bytes(&entry.unwrap().path()))
+        .sum()
+}
+
+fn print_charge(label: &str, f: &fixture::ManagedFixture, observation: &inspection::Observation) {
+    let c = observation.counters();
+    println!(
+        "{label}: coverage {:?} {:?}; Git folder {} bytes, checkout files {} bytes; charged {} \
+         bytes: {} by files read, {} by Git output, {} reserved for Git commands",
         observation.coverage(),
-        Coverage::Complete,
-        "{:?}; {:?}",
         observation.reasons(),
-        observation.counters()
+        tree_bytes(f.common()),
+        tree_bytes(&f.allocation.destination),
+        c.charged_read_bytes,
+        c.observed_file_bytes,
+        c.observed_process_bytes,
+        c.native_input_reserved_bytes,
     );
-    assert!(observation.findings().is_empty());
-    assert!(observation.counters().charged_read_bytes > 128 * 1024 * 1024);
+    if let Some(about) = observation.about() {
+        println!("{label}: {about}");
+    }
+}
+
+#[test]
+fn a_checkout_the_size_of_work_cli_at_full_capacity_charges_its_git_folder_once() {
+    let mut f = fixture::ManagedFixture::new("sha1", "2");
+    // work-cli tracks 316 files of 27.7 MB, and its base's Git folder holds
+    // 6.9 MB. Its two vendored sqlite3.c files are about 9.5 MB each; here
+    // 3.5 MB of each do not compress, which gives a Git folder of at least the
+    // same size, and 314 small files of text make up the rest.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    fs::create_dir(f.path(b"vendor")).unwrap();
+    for name in ["vendor/sqlite3.c", "vendor/sqlcipher.c"] {
+        let mut bytes = noise(&mut state, 3_500_000);
+        bytes.extend(b"static int sqlite3_line(void);\n".repeat(6_000_000 / 31));
+        fs::write(f.path(name.as_bytes()), bytes).unwrap();
+    }
+    fs::create_dir(f.path(b"src")).unwrap();
+    for n in 0..314 {
+        let line = format!("fn item_{n}() -> u64 {{ {n} }}\n");
+        fs::write(
+            f.path(format!("src/item_{n}.rs").as_bytes()),
+            line.repeat(27_000 / line.len()),
+        )
+        .unwrap();
+    }
+    f.git(&["add".as_ref(), ".".as_ref()]);
+    f.git(&["commit".as_ref(), "-m".as_ref(), "work-cli size".as_ref()]);
+    // Full capacity: repository_limit 8 of work's default configuration and
+    // of Foreman's, so this checkout and seven others of the same repository.
+    for n in 1..8 {
+        let sibling = f.temp.path().join(format!("sibling-{n}"));
+        fixture::git(
+            &f.repo,
+            &[
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "-b".as_ref(),
+                format!("sibling-{n}").as_ref(),
+                sibling.as_os_str(),
+            ],
+        );
+    }
+    let first = f.inspect(&empty());
+    print_charge("work-cli size, full capacity", &f, &first);
+    let git_folder = tree_bytes(f.common());
+    let files = tree_bytes(&f.allocation.destination);
+    assert_eq!(first.coverage(), Coverage::Complete, "{:?}", first.reasons());
+    assert!(first.findings().is_empty());
+
+    // The base grows: 2 MB of history that the checkout does not hold.
+    let history = f.repo.join("history");
+    fs::write(&history, noise(&mut state, 2_000_000)).unwrap();
+    fixture::git(&f.repo, &["add".as_ref(), "history".as_ref()]);
+    fixture::git(&f.repo, &["commit".as_ref(), "-m".as_ref(), "grow".as_ref()]);
+    fixture::git(&f.repo, &["rm".as_ref(), "-q".as_ref(), "history".as_ref()]);
+    fixture::git(&f.repo, &["commit".as_ref(), "-m".as_ref(), "shrink".as_ref()]);
+    let grown = f.inspect(&empty());
+    print_charge("Git folder 2 MB larger", &f, &grown);
+    assert_eq!(grown.coverage(), Coverage::Complete, "{:?}", grown.reasons());
+    let growth = tree_bytes(f.common()) - git_folder;
+    let charge = grown.counters().charged_read_bytes - first.counters().charged_read_bytes;
+    println!(
+        "each byte that the Git folder grows adds {:.2} bytes of charge",
+        charge as f64 / growth as f64
+    );
+    // Git's commands of both collections may read the Git folder and the
+    // checkout's files, and the inspection charges them for that once.
+    assert!(
+        first.counters().native_input_reserved_bytes <= git_folder + files,
+        "{:?}",
+        first.counters()
+    );
+    // Both collections read the Git folder, and the Git commands are charged
+    // it once: three times its growth, and a few directory buffers.
+    assert!(charge <= 3 * growth + 256 * 1024, "{charge} for {growth}");
 }
 
 #[test]
