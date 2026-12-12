@@ -3823,7 +3823,12 @@ mod filesystem {
             let proc = TrustedProc::open(b, &mut SystemBoundary)?;
             let fd = open_path(&anchor.last().fd, b".", true, true, b)?;
             let identity = stat(&fd, b)?;
-            equal(&identity, &anchor.last().identity)?;
+            // The anchor's last link is a traversal binding. A Git command of
+            // another process may add or remove a child of the root between
+            // the anchor's stat and this one, which changes size and times
+            // only. The root's full identity, compared by every later recheck,
+            // starts here.
+            binding_equal(&identity, &anchor.last().identity)?;
             b.entry()?;
             Ok(Self {
                 anchor,
