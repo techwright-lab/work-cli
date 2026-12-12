@@ -355,7 +355,7 @@ fn modest_tracked_payload_fits_read_budget_without_hiding_changes() {
         observation.counters()
     );
     assert!(observation.findings().is_empty());
-    assert!(observation.counters().charged_read_bytes <= 1024 * 1024 * 1024);
+    assert!(observation.counters().charged_read_bytes <= 384 * 1024 * 1024);
     bytes[0] = b'b';
     fs::write(&path, &bytes).unwrap();
     let changed = f.inspect(&empty());
@@ -415,6 +415,67 @@ fn print_charge(label: &str, f: &fixture::ManagedFixture, observation: &inspecti
     }
 }
 
+/// The names in the Git folder's pack and object info folders, which a
+/// repack changes: shown when an inspection of this file is incomplete.
+fn object_folders(f: &fixture::ManagedFixture) -> String {
+    ["objects/info", "objects/pack"]
+        .iter()
+        .map(|folder| {
+            let mut names: Vec<_> = fs::read_dir(f.common().join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            format!("{folder}: {names:?}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A commit in `cwd` that starts no automatic maintenance: a detached one
+/// could repack the Git folder while it is inspected.
+fn commit(cwd: &std::path::Path, message: &str) {
+    fixture::git(
+        cwd,
+        &[
+            "-c".as_ref(),
+            "maintenance.auto=false".as_ref(),
+            "commit".as_ref(),
+            "-m".as_ref(),
+            message.as_ref(),
+        ],
+    );
+}
+
+/// Full capacity: repository_limit 8 of work's default configuration and of
+/// Foreman's, so the fixture's checkout and seven others of its repository.
+fn fill_capacity(f: &fixture::ManagedFixture) {
+    for n in 1..8 {
+        let sibling = f.temp.path().join(format!("sibling-{n}"));
+        fixture::git(
+            &f.repo,
+            &[
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "-b".as_ref(),
+                format!("sibling-{n}").as_ref(),
+                sibling.as_os_str(),
+            ],
+        );
+    }
+}
+
+fn assert_complete(f: &fixture::ManagedFixture, observation: &inspection::Observation) {
+    assert_eq!(
+        observation.coverage(),
+        Coverage::Complete,
+        "{:?}; {}",
+        observation.reasons(),
+        object_folders(f)
+    );
+    assert!(observation.findings().is_empty());
+}
+
 #[test]
 fn a_checkout_the_size_of_work_cli_at_full_capacity_charges_its_git_folder_once() {
     let mut f = fixture::ManagedFixture::new("sha1", "2");
@@ -439,71 +500,63 @@ fn a_checkout_the_size_of_work_cli_at_full_capacity_charges_its_git_folder_once(
         .unwrap();
     }
     f.git(&["add".as_ref(), ".".as_ref()]);
-    f.git(&["commit".as_ref(), "-m".as_ref(), "work-cli size".as_ref()]);
-    // Full capacity: repository_limit 8 of work's default configuration and
-    // of Foreman's, so this checkout and seven others of the same repository.
-    for n in 1..8 {
-        let sibling = f.temp.path().join(format!("sibling-{n}"));
-        fixture::git(
-            &f.repo,
-            &[
-                "worktree".as_ref(),
-                "add".as_ref(),
-                "-b".as_ref(),
-                format!("sibling-{n}").as_ref(),
-                sibling.as_os_str(),
-            ],
-        );
-    }
-    let first = f.inspect(&empty());
-    print_charge("work-cli size, full capacity", &f, &first);
+    commit(&f.allocation.destination, "work-cli size");
+    fill_capacity(&f);
+    // One inspection: each one of this size takes a good part of the 30 s
+    // that an inspection may take on a slow CI host.
+    let observation = f.inspect(&empty());
+    print_charge("work-cli size, full capacity", &f, &observation);
+    assert_complete(&f, &observation);
+    // Git's commands of both collections may read the Git folder and the
+    // checkout's files, and the inspection charges them for that once.
     let git_folder = tree_bytes(f.common());
     let files = tree_bytes(&f.allocation.destination);
-    assert_eq!(
-        first.coverage(),
-        Coverage::Complete,
+    assert!(
+        observation.counters().native_input_reserved_bytes <= git_folder + files,
         "{:?}",
-        first.reasons()
+        observation.counters()
     );
-    assert!(first.findings().is_empty());
+}
+
+#[test]
+fn each_byte_that_the_git_folder_grows_is_read_twice_and_reserved_once() {
+    // What a byte of Git folder adds does not depend on the checkout's
+    // files, so a small checkout at full capacity shows it.
+    let mut f = fixture::ManagedFixture::new("sha1", "2");
+    fill_capacity(&f);
+    let first = f.inspect(&empty());
+    print_charge("small checkout, full capacity", &f, &first);
+    assert_complete(&f, &first);
+    let git_folder = tree_bytes(f.common());
 
     // The base grows: 2 MB of history that the checkout does not hold.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let history = f.repo.join("history");
     fs::write(&history, noise(&mut state, 2_000_000)).unwrap();
     fixture::git(&f.repo, &["add".as_ref(), "history".as_ref()]);
-    fixture::git(
-        &f.repo,
-        &["commit".as_ref(), "-m".as_ref(), "grow".as_ref()],
-    );
+    commit(&f.repo, "grow");
     fixture::git(&f.repo, &["rm".as_ref(), "-q".as_ref(), "history".as_ref()]);
-    fixture::git(
-        &f.repo,
-        &["commit".as_ref(), "-m".as_ref(), "shrink".as_ref()],
-    );
+    commit(&f.repo, "shrink");
     let grown = f.inspect(&empty());
     print_charge("Git folder 2 MB larger", &f, &grown);
-    assert_eq!(
-        grown.coverage(),
-        Coverage::Complete,
-        "{:?}",
-        grown.reasons()
-    );
+    assert_complete(&f, &grown);
     let growth = tree_bytes(f.common()) - git_folder;
-    let charge = grown.counters().charged_read_bytes - first.counters().charged_read_bytes;
+    let (before, after) = (first.counters(), grown.counters());
+    let charge = after.charged_read_bytes - before.charged_read_bytes;
+    let read = after.observed_file_bytes - before.observed_file_bytes;
+    let reserved = after.native_input_reserved_bytes - before.native_input_reserved_bytes;
     println!(
-        "each byte that the Git folder grows adds {:.2} bytes of charge",
-        charge as f64 / growth as f64
+        "each byte that the Git folder grows adds {:.2} bytes of charge: {:.2} by files read, \
+         {:.2} reserved for Git commands, the rest by the directory buffers of new object \
+         folders",
+        charge as f64 / growth as f64,
+        read as f64 / growth as f64,
+        reserved as f64 / growth as f64,
     );
-    // Git's commands of both collections may read the Git folder and the
-    // checkout's files, and the inspection charges them for that once.
-    assert!(
-        first.counters().native_input_reserved_bytes <= git_folder + files,
-        "{:?}",
-        first.counters()
-    );
-    // Both collections read the Git folder, and the Git commands are charged
-    // it once: three times its growth, and a few directory buffers.
-    assert!(charge <= 3 * growth + 256 * 1024, "{charge} for {growth}");
+    // Both collections read the Git folder: twice its growth.
+    assert!(read <= 2 * growth, "{read} read for {growth}");
+    // The Git commands of both collections are charged it once.
+    assert!(reserved <= growth, "{reserved} reserved for {growth}");
 }
 
 #[test]
