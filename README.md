@@ -282,12 +282,35 @@ retires the checkout with `outcome` `released` and ends its charge. The
 allocation record stays, and the events of the checkout get an
 `allocation_stage` event with `stage` `released`. The branch stays. The task
 can start again. `--discard`, `--delete-branch` and `--no-preserve` do not apply
-to a held start. A held checkout that was ready once keeps its charge: a writer
-can have used it.
+to a held start.
+
+A checkout that was ready, and that a later start or finish could not observe,
+is `held` too. A caller or a writer can have used it, so its preview shows what
+the release keeps and what it loses. `remove` releases it when its history has
+only its start, its readiness and the heads that starts observed, then the hold;
+any other lifecycle history (a finish, a writer, a run, a capture) is named in
+the refusal and keeps the charge. Its folder and Git registration are gone, or
+its folder is the checkout that the start made, on its branch, with no modified
+or untracked file and only the private Git files that removal accepts. The
+preview lists in `preserved_refs` the refs that keep `HEAD` and each
+per-worktree ref, in `ignored_files` the ignored files that Git deletes, and in
+`unpreserved_commits` the commits (up to ten, then `...`) that only the private
+reflog or `ORIG_HEAD` name, which are lost with the private Git folder. Put a
+commit that you need on a branch before you confirm. Then
+`work remove UUID --confirm-stopped` creates the preserved refs, runs
+`git worktree remove` without force, and ends the charge with `outcome`
+`released`. A detached checkout, or one on another branch, keeps its charge
+until its branch is checked out again.
 
 Removal supports finished, ordinary interactive checkouts. It refuses dirty,
 untracked, or ignored files; unfinished tasks; unknown private Git files; and
-historical supervised, adopted, capture, or retirement state. Keep the allocated
+historical supervised, adopted, capture, or retirement state. Git writes
+`FETCH_HEAD` on a fetch and, with rerere on, `MERGE_RR` on each commit and
+merge: removal accepts `FETCH_HEAD`, and `MERGE_RR` when it is empty. The
+refusal names any other file of the private Git folder; inspect it, keep what
+you need, delete it, and run the same command again. A repository whose host
+turns rerere on in the global Git config can turn it off with
+`git config rerere.enabled false`; removal accepts that setting. Keep the allocated
 branch checked out: detached checkouts and branch changes are unsupported and
 retain their work and charge. `work inspect UUID`
 helps investigate content holds. There is no force flag or recursive fallback.

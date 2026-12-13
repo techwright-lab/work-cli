@@ -1,17 +1,27 @@
-//! The end of a held start. A start that fails after it charged its checkout
-//! leaves the allocation held, because Work does not know what Git did. The
-//! outcome is known again when the history shows that the checkout never became
-//! ready (no caller and no writer had it), and a fresh observation shows that
-//! nothing of it is left to keep: its folder and its Git registration are gone,
-//! or its folder holds no work (see `unused`), and Git removes it. Then the
-//! operator's confirmation that writers stopped ends the charge. Work deletes
-//! nothing else here, and the allocation record and its events stay.
+//! The end of a held checkout. A start that fails after it charged its
+//! checkout leaves the allocation held, because Work does not know what Git
+//! did. The outcome is known again when the history shows that the checkout
+//! never became ready (no caller and no writer had it), and a fresh observation
+//! shows that nothing of it is left to keep: its folder and its Git
+//! registration are gone, or its folder holds no work (see `unused`), and Git
+//! removes it. Then the operator's confirmation that writers stopped ends the
+//! charge.
+//!
+//! A checkout that was ready, and that a later start held, can have had a
+//! caller or a writer. Its history has readiness and nothing beside it. Its
+//! folder is gone, or the preview shows what the release keeps and loses (see
+//! `used`): Work keeps HEAD and each per-worktree ref in a preserved ref, and
+//! Git, without force, deletes the folder with its ignored files and the
+//! private Git folder with its reflog. Work deletes nothing else here, and the
+//! allocation record and its events stay.
 use super::*;
 use crate::allocate::Allocation;
 
 const STAGE: &str = "released";
 const REASON: &str = "held start released: never ready, checkout and Git registration gone, operator confirmed that writers stopped";
 const REASON_REMOVED: &str = "held start released: never ready, its checkout held no work and Git removed it, operator confirmed that writers stopped";
+const REASON_READY: &str = "held checkout released: ready once, checkout and Git registration gone, operator confirmed that writers stopped";
+const REASON_READY_REMOVED: &str = "held checkout released: ready once, its checkout had no modified or untracked file, Work preserved its HEAD and Git removed it, operator confirmed that writers stopped";
 const LEFT: &str = "Work does not know what Git wrote there; inspect it, keep what you need, remove the folder and its Git registration (git worktree remove --force --force PATH), then run the same command again; capacity held";
 
 /// The allocation of the checkout and its charged common Git directory, when
@@ -41,58 +51,100 @@ pub(super) fn held(store: &Store, checkout: Uuid) -> Result<Option<(Allocation, 
     Ok(matches!(state.as_str(), "held" | "retired").then_some((a, common)))
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum History {
+    /// A start that failed before the checkout became ready.
     FailedStart,
+    /// A checkout that became ready, then a later start held it.
+    ReadyOnce,
     Released,
 }
-/// Only a reservation and the stages of a start before readiness, then the
-/// hold. Any other event or lifecycle row means a caller, a writer or another
-/// operation can have had the checkout.
+/// The tables of a lifecycle beside the start: a row in any of them means a
+/// caller, a writer or another operation had the checkout.
+const LIFECYCLE: [&str; 10] = [
+    "task_finishes",
+    "writers",
+    "run_groups",
+    "adopted_groups",
+    "capture_runs",
+    "capture_requirements",
+    "attribution_gaps",
+    "gap_qualifications",
+    "gap_eligibility",
+    "retirement_intents",
+];
+/// Only a reservation, the stages of a start, readiness and the heads that
+/// starts observed, then the hold. Any other event or lifecycle row is named
+/// in the refusal.
 fn history(conn: &rusqlite::Connection, checkout: Uuid) -> Result<History> {
-    let other = "the held checkout was ready once, or has other lifecycle history: a caller or a writer can have used it; capacity held; inspect it and ask for recovery guidance";
-    let blocked: bool = checked(conn.query_row(
-        "SELECT
-        EXISTS(SELECT 1 FROM task_finishes WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM writers WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM run_groups WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM adopted_groups WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM capture_runs WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM capture_requirements WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM attribution_gaps WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM gap_qualifications WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM gap_eligibility WHERE checkout=?1)
-        OR EXISTS(SELECT 1 FROM retirement_intents WHERE checkout=?1)",
-        [checkout.to_string()],
-        |r| r.get(0),
-    ))?;
-    if blocked {
-        return Err(other.into());
+    let other = |what: String| {
+        format!("the held checkout has lifecycle history beside its start and readiness: {what}; a caller or a writer can have used it; capacity held; inspect it and ask for recovery guidance")
+    };
+    for table in LIFECYCLE {
+        let found: bool = checked(conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE checkout=?1)"),
+            [checkout.to_string()],
+            |r| r.get(0),
+        ))?;
+        if found {
+            return Err(other(format!("a row in {table}")));
+        }
     }
     let mut query = checked(conn.prepare(
         "SELECT json_extract(payload,'$.type'),json_extract(payload,'$.stage') FROM outbox WHERE json_extract(payload,'$.checkout')=?1 ORDER BY sequence",
     ))?;
     let mut rows = checked(query.query([checkout.to_string()]))?;
-    let (mut held, mut released) = (false, false);
+    let (mut held, mut ready, mut released) = (false, false, false);
     while let Some(row) = checked(rows.next())? {
         let kind: Option<String> = checked(row.get(0))?;
         let stage: Option<String> = checked(row.get(1))?;
         match (kind.as_deref(), stage.as_deref()) {
-            _ if released => return Err(other.into()),
-            (Some("reserved"), None)
-            | (Some("allocation_stage"), Some("reserved" | "creating" | "created")) => {}
-            (Some("allocation_stage"), Some("held")) => held = true,
-            (Some("allocation_stage"), Some(STAGE)) if held => released = true,
-            _ => return Err(other.into()),
+            (Some("reserved") | Some("head_advanced"), None) if !released => {}
+            (Some("allocation_stage"), Some("reserved" | "creating" | "created")) if !released => {}
+            (Some("allocation_stage"), Some("ready")) if !released => ready = true,
+            (Some("allocation_stage"), Some("held")) if !released => held = true,
+            (Some("allocation_stage"), Some(STAGE)) if held && !released => released = true,
+            _ => {
+                return Err(other(format!(
+                    "the event {} with stage {}",
+                    kind.as_deref().unwrap_or("(none)"),
+                    stage.as_deref().unwrap_or("(none)")
+                )))
+            }
         }
     }
     // Each version of Work records the stages of an allocation. A hold with no
     // recorded stage is not evidence of a start that failed.
-    match (held, released) {
-        (true, false) => Ok(History::FailedStart),
-        (true, true) => Ok(History::Released),
-        _ => Err(other.into()),
+    match (held, released, ready) {
+        (true, false, false) => Ok(History::FailedStart),
+        (true, false, true) => Ok(History::ReadyOnce),
+        (true, true, _) => Ok(History::Released),
+        _ => Err(other("no recorded hold".into())),
     }
+}
+/// The identity of the folder of `a` when it is the checkout that the start
+/// made: Git lists it at its path, with the recorded Git folders.
+fn made(
+    invocation: &crate::git::GitInvocation,
+    a: &Allocation,
+    common: &str,
+) -> Result<Option<crate::identity::CheckoutIdentity>> {
+    let Some(recorded) = &a.identity else {
+        return Ok(None);
+    };
+    if !simple::registered_in(invocation, common, &a.destination)? {
+        return Ok(None);
+    }
+    let Ok(current) =
+        crate::identity::CheckoutIdentity::inspect_with_git(invocation, &a.destination)
+    else {
+        return Ok(None);
+    };
+    Ok((current.path == recorded.path
+        && current.private_git_dir == recorded.private_git_dir
+        && current.common_git_dir == recorded.common_git_dir
+        && current.common_git_dir == Path::new(common))
+    .then_some(current))
 }
 /// Whether the folder that the failed start left is the checkout that it made,
 /// with no work in it. Git made it: Git lists it at its path, with the recorded
@@ -107,36 +159,19 @@ fn unused(invocation: &crate::git::GitInvocation, a: &Allocation, common: &str) 
             a.destination.display()
         )
     };
-    let made = "it is not the checkout that the start made";
-    let Some(recorded) = &a.identity else {
-        return Err(left(made));
+    let Some(current) = made(invocation, a, common)? else {
+        return Err(left("it is not the checkout that the start made"));
     };
-    if !simple::registered_in(invocation, common, &a.destination)? {
-        return Err(left(made));
-    }
-    let current = crate::identity::CheckoutIdentity::inspect_with_git(invocation, &a.destination)
-        .map_err(|_| left(made))?;
-    if current.path != recorded.path
-        || current.private_git_dir != recorded.private_git_dir
-        || current.common_git_dir != recorded.common_git_dir
-        || current.common_git_dir != Path::new(common)
-    {
-        return Err(left(made));
-    }
     if current.head != a.base_commit || simple::roots(invocation, a)? != [a.base_commit.clone()] {
         return Err(left(
             "its HEAD or a per-worktree ref names a commit other than the base commit",
         ));
     }
-    let folder = std::fs::read_dir(&current.private_git_dir)
-        .map_err(|e| format!("private Git folder: {e}; capacity held"))?;
-    for entry in folder {
-        let name = entry
-            .map_err(|e| format!("private Git folder: {e}; capacity held"))?
-            .file_name();
-        if !PRIVATE_GIT_FILES.contains(&name.as_bytes()) {
-            return Err(left("its private Git folder holds other files"));
-        }
+    if let Some(name) = private_artifact(&current.private_git_dir)? {
+        return Err(left(&format!(
+            "its private Git folder holds the file {}, which Work does not know",
+            current.private_git_dir.join(name).display()
+        )));
     }
     let files: Vec<String> = simple::content(invocation, a, &[])?
         .into_iter()
@@ -150,21 +185,157 @@ fn unused(invocation: &crate::git::GitInvocation, a: &Allocation, common: &str) 
     }
     Ok(())
 }
-fn report(a: &Allocation, released: bool, unused: bool) -> Report {
+/// The first file of the private Git folder `dir` that removal does not accept.
+fn private_artifact(dir: &Path) -> Result<Option<std::ffi::OsString>> {
+    let folder =
+        std::fs::read_dir(dir).map_err(|e| format!("private Git folder: {e}; capacity held"))?;
+    for entry in folder {
+        let name = entry
+            .map_err(|e| format!("private Git folder: {e}; capacity held"))?
+            .file_name();
+        if !accepted_private(name.as_bytes(), || empty_file(&dir.join(&name)))? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+/// What the release of a checkout that was ready once keeps and loses.
+#[derive(Default)]
+struct Used {
+    /// HEAD and the commits of per-worktree refs: Work preserves them.
+    roots: Vec<String>,
+    /// Git deletes these with the folder.
+    ignored: Vec<String>,
+    /// Commits that only the private reflog or ORIG_HEAD name: lost.
+    unpreserved: Vec<String>,
+    excludes: Vec<String>,
+}
+/// The folder of a held checkout that was ready once, when it is the checkout
+/// that the start made, on its branch, with no modified or untracked file and
+/// no private Git file that removal does not accept: what its release keeps
+/// and loses. Removal supports no detached checkout and no branch change.
+fn used(invocation: &crate::git::GitInvocation, a: &Allocation, common: &str) -> Result<Used> {
+    let Some(current) = made(invocation, a, common)? else {
+        return Err(format!(
+            "the folder {} of this held checkout is not the checkout that its start made: {LEFT}",
+            a.destination.display()
+        ));
+    };
+    if let Some(name) = private_artifact(&current.private_git_dir)? {
+        return Err(unsupported_private(
+            &current.private_git_dir,
+            name.as_bytes(),
+        ));
+    }
+    let branch = a
+        .request
+        .branch
+        .as_deref()
+        .ok_or("the held checkout records no branch; capacity held")?;
+    let head = simple::run(
+        invocation,
+        Some(&a.destination),
+        "git symbolic-ref",
+        &["symbolic-ref", "-q", "HEAD"],
+    )?;
+    if !matches!(head.status.code(), Some(0 | 1)) {
+        return Err(crate::git::failure_reason(
+            "git symbolic-ref failed",
+            &head.stderr,
+        ));
+    }
+    if head.stdout != format!("refs/heads/{branch}\n").as_bytes() {
+        return Err(format!(
+            "the held checkout {} is not on its branch {branch}, and removal supports no detached checkout and no branch change; check out {branch} again (git switch {branch}), then run the same command again; capacity held",
+            a.destination.display()
+        ));
+    }
+    let excludes = simple::excludes(invocation)?;
+    let ignored = simple::clean(invocation, a, &excludes)?;
+    let roots = simple::roots(invocation, a)?;
+    let unpreserved = lost(invocation, &current.private_git_dir, common, &roots)?;
+    Ok(Used {
+        roots,
+        ignored,
+        unpreserved,
+        excludes,
+    })
+}
+/// The commits that ORIG_HEAD and the reflog of HEAD in the private Git
+/// folder `private` name, and that no ref and none of `roots` holds: Git
+/// deletes their last names with the folder. Up to ten, then `...`.
+fn lost(
+    invocation: &crate::git::GitInvocation,
+    private: &Path,
+    common: &str,
+    roots: &[String],
+) -> Result<Vec<String>> {
+    let read = |name: &str| match std::fs::read_to_string(private.join(name)) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("private Git folder: {e}; capacity held")),
+    };
+    let mut named = BTreeSet::new();
+    for oid in read("ORIG_HEAD")?.split_whitespace().take(1).chain(
+        read("logs/HEAD")?
+            .lines()
+            .flat_map(|line| line.split(' ').take(2)),
+    ) {
+        if !oid.bytes().all(|c| c == b'0') {
+            named.insert(simple::object_id(oid)?);
+        }
+    }
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        "--git-dir",
+        common,
+        "rev-list",
+        "--ignore-missing",
+        "--max-count=11",
+    ];
+    args.extend(named.iter().map(String::as_str));
+    args.extend(["--not", "--all"]);
+    args.extend(roots.iter().map(String::as_str));
+    let output = simple::success(invocation, None, "git rev-list", &args)?;
+    let mut commits: Vec<String> = String::from_utf8(output)
+        .map_err(|_| "invalid Git object id")?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if commits.len() > 10 {
+        commits.truncate(10);
+        commits.push("...".into());
+    }
+    Ok(commits)
+}
+#[derive(Clone, Copy)]
+enum Shown {
+    Released,
+    /// The preview of a release, with the history and whether the folder is there.
+    Preview(History, bool),
+}
+fn report(a: &Allocation, shown: Shown, used: Used) -> Report {
     Report {
         checkout: a.checkout,
         path: a.destination.clone(),
-        outcome: if released { STAGE } else { "preview" },
-        charge_retained: !released,
-        preserved_refs: Vec::new(),
-        next_action: if released {
-            "none; the branch is retained; the task can start again"
-        } else if unused {
-            "a start that failed left this checkout held; it never became ready, and its folder holds no work: its HEAD is the base commit, with no changed, untracked or ignored file; stop all agents and editors, then repeat with --confirm-stopped: git worktree remove deletes the folder, and its charge ends"
+        outcome: if matches!(shown, Shown::Released) {
+            STAGE
         } else {
-            "a start that failed left this checkout held; it never became ready, and its folder and Git registration are gone; stop all agents and editors, then repeat with --confirm-stopped to end its charge"
+            "preview"
         },
-        ignored_files: Vec::new(),
+        charge_retained: !matches!(shown, Shown::Released),
+        preserved_refs: references(a.checkout, &used.roots),
+        next_action: match shown {
+            Shown::Released => "none; the branch is retained; the task can start again",
+            Shown::Preview(History::ReadyOnce, true) => "this held checkout was ready once, so a caller or a writer can have used it; its folder has no modified or untracked file; stop all agents and editors, then repeat with --confirm-stopped: Work keeps HEAD and each per-worktree ref in preserved_refs, git worktree remove deletes the folder with the files in ignored_files and its private Git folder with its reflog, which loses the commits in unpreserved_commits, and its charge ends",
+            Shown::Preview(History::ReadyOnce, false) => "this held checkout was ready once, so a caller or a writer can have used it; its folder and Git registration are gone, so nothing of it is left to lose; stop all agents and editors, then repeat with --confirm-stopped to end its charge",
+            Shown::Preview(_, true) => "a start that failed left this checkout held; it never became ready, and its folder holds no work: its HEAD is the base commit, with no changed, untracked or ignored file; stop all agents and editors, then repeat with --confirm-stopped: git worktree remove deletes the folder, and its charge ends",
+            Shown::Preview(_, false) => "a start that failed left this checkout held; it never became ready, and its folder and Git registration are gone; stop all agents and editors, then repeat with --confirm-stopped to end its charge",
+        },
+        ignored_files: used.ignored,
+        unpreserved_commits: used.unpreserved,
         discarded: None,
         branch: None,
     }
@@ -186,22 +357,30 @@ pub(super) fn command(
         history(&store.conn, a.checkout)?
     };
     if recorded == History::Released {
-        return Ok(report(&a, true, false));
+        return Ok(report(&a, Shown::Released, Used::default()));
     }
     let mut lock = unlocked_common(AllocationCommonLock::acquire(
         store,
         std::path::Path::new(&common),
     ))?;
     let removed = simple::present(&a)?;
+    let mut kept = Vec::new();
     if removed {
-        unused(invocation, &a, &common)?;
+        let found = if recorded == History::ReadyOnce {
+            used(invocation, &a, &common)?
+        } else {
+            unused(invocation, &a, &common)?;
+            Used::default()
+        };
         if !options.confirmed {
-            return Ok(report(&a, false, true));
+            return Ok(report(&a, Shown::Preview(recorded, true), found));
         }
         checked(lock.revalidate(store))?;
         checked(guard.revalidate(store))?;
-        simple::remove(invocation, &a, &[], false)?;
+        simple::preserve_head(invocation, &a, &found.roots)?;
+        simple::remove(invocation, &a, &found.excludes, false)?;
         lock.after_tree_write();
+        kept = found.roots;
     }
     if simple::present(&a)? {
         return Err(format!(
@@ -213,7 +392,7 @@ pub(super) fn command(
         return Err("a start that failed left a Git registration of this held checkout: inspect it, remove it (git worktree prune, after git worktree unlock PATH when Git locked it), then run the same command again; capacity held".into());
     }
     if !options.confirmed {
-        return Ok(report(&a, false, false));
+        return Ok(report(&a, Shown::Preview(recorded, false), Used::default()));
     }
     checked(lock.revalidate(store))?;
     checked(guard.revalidate(store))?;
@@ -234,7 +413,7 @@ pub(super) fn command(
     ))?;
     if checked(serde_json::from_str::<serde_json::Value>(&record))?
         != checked(serde_json::to_value(&a))?
-        || history(&tx, a.checkout)? != History::FailedStart
+        || history(&tx, a.checkout)? != recorded
     {
         return Err("the held checkout changed; capacity held; run the same command again".into());
     }
@@ -251,9 +430,24 @@ pub(super) fn command(
             checkout: a.checkout,
             operation: a.request.operation,
             stage: STAGE.into(),
-            reason: Some(if removed { REASON_REMOVED } else { REASON }.into()),
+            reason: Some(
+                match (recorded, removed) {
+                    (History::ReadyOnce, true) => REASON_READY_REMOVED,
+                    (History::ReadyOnce, false) => REASON_READY,
+                    (_, true) => REASON_REMOVED,
+                    (_, false) => REASON,
+                }
+                .into(),
+            ),
         },
     ))?;
     commit(tx)?;
-    Ok(report(&a, true, false))
+    Ok(report(
+        &a,
+        Shown::Released,
+        Used {
+            roots: kept,
+            ..Used::default()
+        },
+    ))
 }

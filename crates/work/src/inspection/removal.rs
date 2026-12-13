@@ -46,6 +46,10 @@ pub(crate) struct Report {
     pub next_action: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_files: Vec<String>,
+    /// The preview of a held checkout's release: commits that only its private
+    /// reflog or ORIG_HEAD name, which the release loses.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unpreserved_commits: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discarded: Option<journal::Discarded>,
     /// With `--delete-branch`: what became of the branch.
@@ -94,6 +98,7 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
             "stop all agents and editors, then repeat with --confirm-stopped"
         },
         ignored_files: Vec::new(),
+        unpreserved_commits: Vec::new(),
         discarded: None,
         branch: None,
     }
