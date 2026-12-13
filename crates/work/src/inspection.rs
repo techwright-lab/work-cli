@@ -1839,6 +1839,9 @@ fn parse_config(
                 });
                 true
             }
+            // Off where the host's global config turns it on: Git then writes no
+            // rerere state.
+            b"rerere.enabled" => value == b"false",
             b"user.name" | b"user.email" => true,
             _ => {
                 if !((key.starts_with(b"remote.")

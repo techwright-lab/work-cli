@@ -211,13 +211,14 @@ fn discarded(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Re
         )
     };
     let mut private = Vec::new();
-    let folder = std::fs::read_dir(&identity(a)?.private_git_dir)
-        .map_err(|e| format!("private Git folder: {e}; capacity held"))?;
+    let dir = &identity(a)?.private_git_dir;
+    let folder =
+        std::fs::read_dir(dir).map_err(|e| format!("private Git folder: {e}; capacity held"))?;
     for entry in folder {
         let name = entry
             .map_err(|e| format!("private Git folder: {e}; capacity held"))?
             .file_name();
-        if !PRIVATE_GIT_FILES.contains(&name.as_bytes()) {
+        if !accepted_private(name.as_bytes(), || empty_file(&dir.join(&name)))? {
             private.push(printable(name.as_bytes()));
         }
     }
