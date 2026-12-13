@@ -99,11 +99,17 @@ fn history(conn: &rusqlite::Connection, checkout: Uuid) -> Result<History> {
         let kind: Option<String> = checked(row.get(0))?;
         let stage: Option<String> = checked(row.get(1))?;
         match (kind.as_deref(), stage.as_deref()) {
-            (Some("reserved") | Some("head_advanced"), None) if !released => {}
-            (Some("allocation_stage"), Some("reserved" | "creating" | "created")) if !released => {}
-            (Some("allocation_stage"), Some("ready")) if !released => ready = true,
-            (Some("allocation_stage"), Some("held")) if !released => held = true,
-            (Some("allocation_stage"), Some(STAGE)) if held && !released => released = true,
+            _ if released => {
+                return Err(other(format!(
+                    "the event {} after the release",
+                    kind.as_deref().unwrap_or("(none)")
+                )))
+            }
+            (Some("reserved") | Some("head_advanced"), None)
+            | (Some("allocation_stage"), Some("reserved" | "creating" | "created")) => {}
+            (Some("allocation_stage"), Some("ready")) => ready = true,
+            (Some("allocation_stage"), Some("held")) => held = true,
+            (Some("allocation_stage"), Some(STAGE)) if held => released = true,
             _ => {
                 return Err(other(format!(
                     "the event {} with stage {}",
