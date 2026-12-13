@@ -393,10 +393,11 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     assert_eq!(f.charged(), 1);
 }
 
-// A checkout that was ready once can have had a caller or a writer: its hold
-// keeps the charge, also when its folder is gone.
+// A checkout that was ready once can have had a caller or a writer. When its
+// folder and its Git registration are gone, the preview says so, and the
+// confirmation ends the charge.
 #[test]
-fn a_held_checkout_that_was_ready_keeps_its_charge() {
+fn a_held_checkout_that_was_ready_and_is_gone_is_released_after_a_preview() {
     let f = Fixture::new();
     let checkout = f.start("ready");
     fs::remove_dir_all(&checkout).unwrap();
@@ -409,10 +410,14 @@ fn a_held_checkout_that_was_ready_keeps_its_charge() {
         "held"
     );
     git(&f.repo, &["worktree", "prune"]);
-    let refused = f.work(&["remove", "ready", "--confirm-stopped"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8(refused.stderr)
+    let preview = f.json(&["remove", "ready"]);
+    assert_eq!(preview["outcome"], "preview");
+    assert!(preview["next_action"]
+        .as_str()
         .unwrap()
         .contains("was ready once"));
     assert_eq!(f.charged(), 1);
+    let released = f.json(&["remove", "ready", "--confirm-stopped"]);
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(f.charged(), 0);
 }

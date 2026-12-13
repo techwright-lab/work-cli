@@ -287,9 +287,12 @@ fn detached_checkout_is_explicitly_unsupported_and_retained() {
     support::git(path, &["commit", "--allow-empty", "-m", "detached work"]);
     let head = support::git(path, &["rev-parse", "HEAD"]);
     assert!(!command(&f, &["finish", "task"]).status.success());
-    assert!(!command(&f, &["remove", "task", "--confirm-stopped"])
-        .status
-        .success());
+    let refused = command(&f, &["remove", "task", "--confirm-stopped"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("is not on its branch topic"),
+        "{refused:?}"
+    );
     assert_eq!(support::git(path, &["rev-parse", "HEAD"]), head);
     assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
 }
@@ -358,10 +361,25 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
 }
 
-// A checkout that was ready once can have had a caller or a writer: its hold
-// keeps the charge, also when its folder is gone.
+/// A later start that cannot observe the checkout of `task` holds it: here its
+/// folder is away during that start.
+fn hold_ready(f: &Fixture, task: &str, path: &std::path::Path) {
+    let away = f.temp.path().join("away");
+    std::fs::rename(path, &away).unwrap();
+    assert!(!f
+        .start(&uuid::Uuid::now_v7().to_string(), task, task, &[])
+        .status
+        .success());
+    std::fs::rename(&away, path).unwrap();
+    let status = json(command(f, &["status", "--json"]));
+    assert_eq!(status["checkouts"][0]["state"], "held");
+}
+
+// A checkout that was ready once can have had a caller or a writer. When its
+// folder and its Git registration are gone, nothing of it is left to lose:
+// the preview says so, and the confirmation ends the charge.
 #[test]
-fn a_held_checkout_that_was_ready_keeps_its_charge() {
+fn a_held_checkout_that_was_ready_and_is_gone_is_released_after_a_preview() {
     let f = Fixture::new();
     let ready = json(f.start(&uuid::Uuid::now_v7().to_string(), "ready", "ready", &[]));
     let path = std::path::PathBuf::from(ready["destination"].as_str().unwrap());
@@ -373,10 +391,73 @@ fn a_held_checkout_that_was_ready_keeps_its_charge() {
     let status = json(command(&f, &["status", "--json"]));
     assert_eq!(status["checkouts"][0]["state"], "held");
     support::git(&f.repo, &["worktree", "prune"]);
-    let refused = command(&f, &["remove", "ready", "--confirm-stopped"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8(refused.stderr)
+    let preview = json(command(&f, &["remove", "ready"]));
+    assert_eq!(preview["outcome"], "preview");
+    assert!(preview["next_action"]
+        .as_str()
         .unwrap()
         .contains("was ready once"));
     assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
+    let released = json(command(&f, &["remove", "ready", "--confirm-stopped"]));
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 0);
+}
+
+// When its folder is there, the preview shows what the release keeps and what
+// it loses: HEAD gets a preserved ref, Git deletes the ignored files, and a
+// commit that only the private reflog names is lost. A modified or untracked
+// file holds the release.
+#[test]
+fn a_held_checkout_that_was_ready_is_released_after_a_preview_of_what_is_lost() {
+    let f = Fixture::new();
+    let ready = json(f.start(&uuid::Uuid::now_v7().to_string(), "ready", "ready", &[]));
+    let id = ready["checkout"].as_str().unwrap().to_owned();
+    let path = std::path::PathBuf::from(ready["destination"].as_str().unwrap());
+    support::git(&path, &["commit", "--allow-empty", "-m", "kept"]);
+    let kept = support::git(&path, &["rev-parse", "HEAD"]);
+    support::git(&path, &["commit", "--allow-empty", "-m", "lost"]);
+    let lost = support::git(&path, &["rev-parse", "HEAD"]);
+    support::git(&path, &["reset", "--hard", "HEAD~1"]);
+    support::git(&path, &["fetch", f.repo.to_str().unwrap(), "main"]);
+    hold_ready(&f, "ready", &path);
+
+    std::fs::write(path.join("notes"), "notes\n").unwrap();
+    let held = command(&f, &["remove", "ready", "--confirm-stopped"]);
+    assert!(!held.status.success(), "{held:?}");
+    assert!(
+        String::from_utf8_lossy(&held.stderr).contains("modified or untracked files: notes"),
+        "{held:?}"
+    );
+    std::fs::remove_file(path.join("notes")).unwrap();
+    std::fs::write(f.repo.join(".git/info/exclude"), "cache/\n").unwrap();
+    std::fs::create_dir(path.join("cache")).unwrap();
+    std::fs::write(path.join("cache/build"), "build\n").unwrap();
+
+    let preview = json(command(&f, &["remove", "ready"]));
+    assert_eq!(preview["outcome"], "preview");
+    assert_eq!(preview["charge_retained"], true);
+    let reference = format!("refs/work-preserved/{id}/{kept}");
+    assert_eq!(preview["preserved_refs"], serde_json::json!([reference]));
+    assert_eq!(preview["ignored_files"], serde_json::json!(["cache/"]));
+    assert_eq!(preview["unpreserved_commits"], serde_json::json!([lost]));
+    assert!(preview["next_action"]
+        .as_str()
+        .unwrap()
+        .contains("was ready once"));
+    assert!(path.join("cache/build").is_file());
+    assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
+
+    let released = json(command(&f, &["remove", "ready", "--confirm-stopped"]));
+    assert_eq!(released["outcome"], "released");
+    assert_eq!(released["charge_retained"], false);
+    assert_eq!(released["preserved_refs"], serde_json::json!([reference]));
+    assert!(!path.exists());
+    assert_eq!(support::git(&f.repo, &["rev-parse", &reference]), kept);
+    assert_eq!(
+        support::git(&f.repo, &["rev-parse", "refs/heads/ready"]),
+        kept
+    );
+    assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 0);
+    let again = json(command(&f, &["remove", &id, "--confirm-stopped"]));
+    assert_eq!(again["outcome"], "released");
 }

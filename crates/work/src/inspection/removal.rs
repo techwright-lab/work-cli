@@ -46,6 +46,10 @@ pub(crate) struct Report {
     pub next_action: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_files: Vec<String>,
+    /// The preview of a held checkout's release: commits that only its private
+    /// reflog or ORIG_HEAD name, which the release loses.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unpreserved_commits: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discarded: Option<journal::Discarded>,
     /// With `--delete-branch`: what became of the branch.
@@ -94,6 +98,7 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
             "stop all agents and editors, then repeat with --confirm-stopped"
         },
         ignored_files: Vec::new(),
+        unpreserved_commits: Vec::new(),
         discarded: None,
         branch: None,
     }
@@ -148,6 +153,15 @@ fn clean(
     if !captured.observation.findings().is_empty() {
         return Err("dirty, untracked or ignored content; commit or move it before removal".into());
     }
+    let private_dir = identity(
+        &captured
+            .context
+            .as_ref()
+            .ok_or("context missing")?
+            .allocation,
+    )?
+    .private_git_dir
+    .clone();
     let physical = captured
         .physical
         .as_mut()
@@ -156,8 +170,11 @@ fn clean(
     checked(recovery_refs::sync::persistent_manifest(&inputs.common))?;
     let b = &mut captured.budget;
     for name in checked(inputs.private.list(b"", b))? {
-        if !PRIVATE_GIT_FILES.contains(&name.as_slice()) {
-            return Err("unsupported private Git artifact; retained for inspection".into());
+        let accepted = accepted_private(&name, || {
+            Ok(checked(inputs.private.optional(&name, b))?.is_some_and(|bytes| bytes.is_empty()))
+        })?;
+        if !accepted {
+            return Err(unsupported_private(&private_dir, &name));
         }
         if name == b"logs"
             && checked(inputs.private.list(b"logs", b))?
@@ -198,8 +215,9 @@ fn clean(
     Ok((captured, roots))
 }
 /// The files of a checkout's private Git folder that removal accepts without
-/// `--discard`. Any other file belongs to a caller.
-const PRIVATE_GIT_FILES: [&[u8]; 9] = [
+/// `--discard`. Any other file belongs to a caller. A fetch writes FETCH_HEAD:
+/// it names commits of a remote, and holds no work.
+const PRIVATE_GIT_FILES: [&[u8]; 10] = [
     b"HEAD",
     b"index",
     b"commondir",
@@ -209,7 +227,32 @@ const PRIVATE_GIT_FILES: [&[u8]; 9] = [
     b"logs",
     b"refs",
     b"COMMIT_EDITMSG",
+    b"FETCH_HEAD",
 ];
+/// The files that removal accepts only when they are empty. With rerere on,
+/// each commit and merge writes MERGE_RR; it holds work only while it names a
+/// conflict.
+const EMPTY_PRIVATE_GIT_FILES: [&[u8]; 1] = [b"MERGE_RR"];
+/// Whether removal accepts the file `name` of a private Git folder; `empty`
+/// tells whether that file is empty.
+fn accepted_private(name: &[u8], empty: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    Ok(PRIVATE_GIT_FILES.contains(&name) || (EMPTY_PRIVATE_GIT_FILES.contains(&name) && empty()?))
+}
+/// Whether `path` is an empty regular file.
+fn empty_file(path: &Path) -> Result<bool> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{}: {e}; capacity held", path.display()))?;
+    Ok(metadata.is_file() && metadata.len() == 0)
+}
+/// The refusal for the file `name` of the private Git folder `private`.
+fn unsupported_private(private: &Path, name: &[u8]) -> String {
+    format!(
+        "unsupported private Git artifact {}: work does not know whether it holds work; \
+         inspect it, keep what you need, delete it, then run the same command again; \
+         capacity held",
+        private.join(std::ffi::OsStr::from_bytes(name)).display()
+    )
+}
 fn identity(a: &crate::allocate::Allocation) -> Result<&crate::identity::CheckoutIdentity> {
     a.identity
         .as_ref()
@@ -906,7 +949,7 @@ mod tests {
             let args: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
             crate::inspection::fixture::git(&f.repo, &args);
         };
-        config(&["config", "rerere.enabled", "false"]);
+        config(&["config", "gc.auto", "0"]);
         let held = invoke(&f, &["remove", "inspection"], None);
         assert!(!held.status.success(), "{held:?}");
         let file = f
@@ -920,17 +963,82 @@ mod tests {
         assert!(
             stderr.contains(&format!(
                 "inspection incomplete: [UnsupportedConfig]; work does not support the Git \
-                 setting rerere.enabled in {0}; remove it from that file (for example: git \
-                 config --file {0} --unset-all rerere.enabled), then run the same command again",
+                 setting gc.auto in {0}; remove it from that file (for example: git \
+                 config --file {0} --unset-all gc.auto), then run the same command again",
                 file.display()
             )),
             "{held:?}"
         );
-        config(&["config", "--unset", "rerere.enabled"]);
+        config(&["config", "--unset", "gc.auto"]);
         assert_eq!(
             json(invoke(&f, &["remove", "inspection"], None))["outcome"],
             "preview"
         );
+    }
+    /// A host whose global Git config turns rerere on: the repository turns it
+    /// off, or Git writes rr-cache and MERGE_RR, and a fetch writes FETCH_HEAD.
+    /// None of these holds work, and removal accepts each. A file of the
+    /// private Git folder that holds removal is named, with the way out.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn files_that_git_writes_in_normal_use_do_not_hold_removal() {
+        let f = ManagedFixture::new("sha1", "2");
+        let path = &f.allocation.destination;
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(std::ffi::OsStr::new).collect();
+            crate::inspection::fixture::git(cwd, &args);
+        };
+        git(path, &["fetch", f.repo.to_str().unwrap(), "main"]);
+        git(
+            path,
+            &[
+                "-c",
+                "rerere.enabled=true",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "work",
+            ],
+        );
+        let private = f
+            .allocation
+            .identity
+            .as_ref()
+            .unwrap()
+            .private_git_dir
+            .clone();
+        assert!(private.join("FETCH_HEAD").is_file());
+        assert_eq!(std::fs::read(private.join("MERGE_RR")).unwrap(), b"");
+        assert!(f.repo.join(".git/rr-cache").is_dir());
+        json(invoke(&f, &["finish", "inspection"], None));
+        git(&f.repo, &["config", "rerere.enabled", "false"]);
+        assert_eq!(
+            json(invoke(&f, &["remove", "inspection"], None))["outcome"],
+            "preview"
+        );
+
+        // MERGE_RR that names a conflict holds work.
+        std::fs::write(private.join("MERGE_RR"), b"conflict\0tracked\0").unwrap();
+        let held = invoke(&f, &["remove", "inspection"], None);
+        assert!(!held.status.success(), "{held:?}");
+        assert!(
+            String::from_utf8_lossy(&held.stderr).contains(&format!(
+                "unsupported private Git artifact {}: work does not know whether it holds \
+                 work; inspect it, keep what you need, delete it, then run the same command \
+                 again; capacity held",
+                private.join("MERGE_RR").display()
+            )),
+            "{held:?}"
+        );
+        std::fs::write(private.join("MERGE_RR"), b"").unwrap();
+        let removed = json(invoke(
+            &f,
+            &["remove", "inspection", "--confirm-stopped"],
+            None,
+        ));
+        assert_eq!(removed["outcome"], "removed");
+        assert!(!path.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
     }
     #[test]
     #[cfg(not(target_os = "macos"))]

@@ -46,7 +46,7 @@ fn run_with(
             }
         })
 }
-fn run(
+pub(super) fn run(
     invocation: &Invocation,
     cwd: Option<&Path>,
     name: &str,
@@ -54,7 +54,7 @@ fn run(
 ) -> Result<std::process::Output> {
     run_with(invocation, cwd, name, args, |_| {})
 }
-fn success(
+pub(super) fn success(
     invocation: &Invocation,
     cwd: Option<&Path>,
     name: &str,
@@ -72,7 +72,7 @@ fn success(
 // Work runs Git without the user's global config, but files that the user's
 // global excludes name (such as Finder's .DS_Store) are ignored files to the
 // user. Both the dirty check and the removal treat them as ignored.
-fn excludes(invocation: &Invocation) -> Result<Vec<String>> {
+pub(super) fn excludes(invocation: &Invocation) -> Result<Vec<String>> {
     let variable = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     let (Some(home), xdg) = (variable("HOME"), variable("XDG_CONFIG_HOME")) else {
         return Ok(Vec::new());
@@ -180,7 +180,11 @@ pub(super) fn content(
     Ok(entries)
 }
 /// Refuses modified and untracked files; returns the ignored files.
-fn clean(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Result<Vec<String>> {
+pub(super) fn clean(
+    invocation: &Invocation,
+    a: &Allocation,
+    excludes: &[String],
+) -> Result<Vec<String>> {
     let (mut held, mut ignored) = (Vec::new(), Vec::new());
     for (kind, path) in content(invocation, a, excludes)? {
         if kind == Kind::Ignored {
@@ -211,13 +215,14 @@ fn discarded(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Re
         )
     };
     let mut private = Vec::new();
-    let folder = std::fs::read_dir(&identity(a)?.private_git_dir)
-        .map_err(|e| format!("private Git folder: {e}; capacity held"))?;
+    let dir = &identity(a)?.private_git_dir;
+    let folder =
+        std::fs::read_dir(dir).map_err(|e| format!("private Git folder: {e}; capacity held"))?;
     for entry in folder {
         let name = entry
             .map_err(|e| format!("private Git folder: {e}; capacity held"))?
             .file_name();
-        if !PRIVATE_GIT_FILES.contains(&name.as_bytes()) {
+        if !accepted_private(name.as_bytes(), || empty_file(&dir.join(&name)))? {
             private.push(printable(name.as_bytes()));
         }
     }
@@ -241,7 +246,7 @@ fn observe(
         Ok((clean(invocation, a, excludes)?, None))
     }
 }
-fn object_id(text: &str) -> Result<String> {
+pub(super) fn object_id(text: &str) -> Result<String> {
     if !matches!(text.len(), 40 | 64)
         || !text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
     {
@@ -464,7 +469,11 @@ pub(super) fn present(a: &Allocation) -> Result<bool> {
     }
 }
 /// One create-only ref for the checkout's last commit; an existing equal ref is kept.
-fn preserve_head(invocation: &Invocation, a: &Allocation, roots: &[String]) -> Result<()> {
+pub(super) fn preserve_head(
+    invocation: &Invocation,
+    a: &Allocation,
+    roots: &[String],
+) -> Result<()> {
     for (reference, root) in references(a.checkout, roots).iter().zip(roots) {
         let cwd = Some(a.destination.as_path());
         let found = run(
