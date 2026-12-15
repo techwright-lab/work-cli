@@ -3,9 +3,11 @@
 ## Ordinary users: download the native binary
 
 `work` is a native executable. **No repository checkout, Rust toolchain or Python
-is required to run it.** Two platforms are supported:
+is required to run it.** Three platforms are supported:
 
 - Linux x86_64, with glibc >=2.36 and Git at `/usr/bin/git`.
+- Linux arm64 (aarch64), with glibc >=2.36 and Git at `/usr/bin/git`, from the
+  release after v0.4.9.
 - macOS on Apple Silicon, with Git. Use the Git from Xcode or the Command Line
   Tools, or Homebrew Git.
 
@@ -29,6 +31,10 @@ sha256sum --check work-0.4.9-linux-x86_64.sha256 &&
   install -m 755 work-0.4.9-linux-x86_64 "$HOME/.local/bin/work" &&
   work --version
 ```
+
+Linux arm64: releases after v0.4.9 also publish `work-VERSION-linux-arm64` and
+its `.sha256`. Use the same commands with `linux-arm64` in place of
+`linux-x86_64`. Linux arm64 has no full bundle.
 
 macOS on Apple Silicon:
 
@@ -54,16 +60,19 @@ existing installation intact until its ownership and update method are known;
 use the helper for an installer-managed `work` link instead of overwriting it.
 
 Standalone assets become available after their version is published, not when a
-PR opens. Releases from v0.2.0 have standalone Linux assets; macOS assets start
-at v0.4.0. Earlier releases already contain the same native executable at
-`bin/work` inside `work-cli-VERSION-linux-x86_64.tar.gz`: verify that archive's
-sidecar, extract it and install `bin/work`. No clone or Python is needed for that
+PR opens. Releases from v0.2.0 have standalone Linux x86_64 assets; macOS assets
+start at v0.4.0, and Linux arm64 assets after v0.4.9. Earlier releases already
+contain the same native executable at `bin/work` inside
+`work-cli-VERSION-linux-x86_64.tar.gz`: verify that archive's sidecar, extract
+it and install `bin/work`. No clone or Python is needed for that
 path either.
 
 The optional full bundle adds configuration examples, the agent skill, installer
 and this runbook. Checksums detect corruption; GitHub/publisher access remains the
 authenticity trust. The sidecar is not a cryptographic signing identity. Native
-Linux runner builds, x86_64 and ARM64, remain CI coverage, not release assets.
+Linux runner builds, x86_64 and ARM64, remain CI coverage, not release assets:
+the Linux arm64 asset is built and tested in the pinned qualification container
+on an arm64 runner.
 
 ## Direct binary updates and rollback
 
@@ -316,11 +325,15 @@ Finish, preview and operator-confirmed removal remain separate steps.
 4. Run `python3 tools/release_version.py --tag vVERSION`. Confirm no such tag/release
    exists. With explicit publication authorization, create an annotated tag at the
    tested commit and push only that tag. Keep published tags/assets immutable.
-5. Tag CI reruns qualification and the macOS job, and rejects tag/workspace/lockfile
-   mismatches. Publication downloads the pinned-container qualified Linux artifact
-   and the macOS artifact that the macOS job tested. It verifies the binary and
-   bundle checksums for each platform, then creates the GitHub Release with those
-   eight assets and generated notes. No native Linux runner binary is substituted.
+5. Tag CI reruns qualification, the Linux arm64 job and the macOS job, and
+   rejects tag/workspace/lockfile mismatches. The Linux arm64 job runs the
+   complete workspace suite in the pinned container (Git 2.55.0) on an arm64
+   runner, then builds the binary there and checks its version. Publication
+   downloads the pinned-container qualified Linux artifact, the Linux arm64
+   binary and the macOS artifact that the macOS job tested. It verifies the
+   binary and bundle checksums for each platform (Linux arm64 has a binary
+   only), then creates the GitHub Release with those ten assets and generated notes. No native Linux runner
+   binary is substituted.
 6. Download public assets afresh, verify binary and bundle checksums and version,
    and exercise a disposable installation. Record tag/commit, workflow and digests.
    Upgrade operator installations only with stopped-operation authorization.

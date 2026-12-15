@@ -117,6 +117,40 @@ jobs:
           path: target/dist/*
           if-no-files-found: error
 
+  # The Linux arm64 release binary: built and tested in the pinned qualification
+  # image, as the x86_64 one, on a native arm64 runner.
+  linux-arm64:
+    name: linux (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      WORK_QUALIFICATION_GIT_VERSION: '2.55.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned Linux qualification environment
+        run: docker build --build-arg GIT_VERSION="$WORK_QUALIFICATION_GIT_VERSION" -f tools/qualification/Dockerfile -t "work-cli-qualification:rust-1.98.1-git-$WORK_QUALIFICATION_GIT_VERSION" .
+      - name: Fetch locked dependencies
+        run: tools/qualification/container.sh fetch --locked
+      - name: Complete workspace suite
+        run: tools/qualification/container.sh test --workspace --locked --no-fail-fast -- --test-threads=4
+      - name: Build release binary
+        run: tools/qualification/container.sh build --release --locked -p work-cli --bin work
+      - name: Check version
+        run: test "$(tools/qualification/container.sh -- target/container/release/work --version)" = "work $(python3 tools/release_version.py)"
+      - name: Package
+        run: |
+          binary="work-$(python3 tools/release_version.py)-linux-arm64"
+          mkdir -p target/dist
+          install -m 755 target/container/release/work "target/dist/$binary"
+          cd target/dist
+          sha256sum "$binary" > "$binary.sha256"
+          sha256sum --check "$binary.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: work-cli-linux-arm64
+          path: target/dist/*
+          if-no-files-found: error
+
   macos:
     name: macos (arm64)
     runs-on: macos-15
@@ -211,14 +245,15 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, macos]
+    needs: [build, macos, linux-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      # Publish the Linux archive exercised by the pinned-container smoke test and
-      # the macOS files smoke-tested on the macos-15 runner. The native Linux
-      # matrix builds remain CI coverage, not release assets.
+      # Publish the Linux archive exercised by the pinned-container smoke test,
+      # the macOS files smoke-tested on the macos-15 runner, and the Linux arm64
+      # binary built and tested in the pinned container. The native Linux matrix
+      # builds remain CI coverage, not release assets.
       - uses: actions/download-artifact@v4
         with:
           name: work-cli-linux-x86_64-qualified
@@ -226,6 +261,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: work-cli-macos-arm64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: work-cli-linux-arm64
           path: dist
       - name: Publish GitHub release
         env:
@@ -240,12 +279,15 @@ jobs:
             sha256sum --check "$binary.sha256" "$bundle.sha256"
             files+=("$binary" "$binary.sha256" "$bundle" "$bundle.sha256")
           done
+          binary="work-$version-linux-arm64"
+          sha256sum --check "$binary.sha256"
+          files+=("$binary" "$binary.sha256")
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
 
   ci:
     if: always()
-    needs: [lint, test, qualification, macos, build]
+    needs: [lint, test, qualification, macos, linux-arm64, build]
     runs-on: ubuntu-latest
     steps:
       - name: Require every job to pass
