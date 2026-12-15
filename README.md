@@ -71,9 +71,9 @@ an installer-managed link with the direct-install command.
 
 ## Requirements and build
 
-Requires Linux x86_64 or arm64 and **Git at `/usr/bin/git`**, or macOS on Apple Silicon
-with Git. On macOS, use the Git from Xcode or the Command Line Tools, or Homebrew
-Git. Source builds use Rust 1.98.1.
+Requires Linux x86_64 or arm64 and **Git at `/usr/bin/git`**, or macOS on Apple
+Silicon with Git. On macOS, use the Git from Xcode or the Command Line Tools, or
+Homebrew Git. Source builds use Rust 1.98.1.
 On macOS, `setup`, `start`, `status`, `finish` and `remove` work. Removal on macOS
 uses Git's own check; see [Removal on macOS](#removal-on-macos).
 Work uses the selected Git without a version minimum. Work was run with Git 2.48.1

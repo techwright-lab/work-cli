@@ -60,10 +60,11 @@ existing installation intact until its ownership and update method are known;
 use the helper for an installer-managed `work` link instead of overwriting it.
 
 Standalone assets become available after their version is published, not when a
-PR opens. Releases from v0.2.0 have standalone Linux assets; macOS assets start
-at v0.4.0, and Linux arm64 assets after v0.4.9. Earlier releases already contain the same native executable at
-`bin/work` inside `work-cli-VERSION-linux-x86_64.tar.gz`: verify that archive's
-sidecar, extract it and install `bin/work`. No clone or Python is needed for that
+PR opens. Releases from v0.2.0 have standalone Linux x86_64 assets; macOS assets
+start at v0.4.0, and Linux arm64 assets after v0.4.9. Earlier releases already
+contain the same native executable at `bin/work` inside
+`work-cli-VERSION-linux-x86_64.tar.gz`: verify that archive's sidecar, extract
+it and install `bin/work`. No clone or Python is needed for that
 path either.
 
 The optional full bundle adds configuration examples, the agent skill, installer
@@ -330,8 +331,8 @@ Finish, preview and operator-confirmed removal remain separate steps.
    runner, then builds the binary there and checks its version. Publication
    downloads the pinned-container qualified Linux artifact, the Linux arm64
    binary and the macOS artifact that the macOS job tested. It verifies the
-   binary and bundle checksums for each platform, then creates the GitHub
-   Release with those ten assets and generated notes. No native Linux runner
+   binary and bundle checksums for each platform (Linux arm64 has a binary
+   only), then creates the GitHub Release with those ten assets and generated notes. No native Linux runner
    binary is substituted.
 6. Download public assets afresh, verify binary and bundle checksums and version,
    and exercise a disposable installation. Record tag/commit, workflow and digests.
