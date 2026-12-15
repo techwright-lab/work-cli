@@ -24,6 +24,10 @@ sha256sum --check work-0.4.9-linux-x86_64.sha256 &&
   work --version
 ```
 
+Linux arm64: the same commands with `linux-arm64` in place of `linux-x86_64`.
+Releases after v0.4.9 publish `work-VERSION-linux-arm64`; v0.4.9 and earlier
+have no Linux arm64 binary.
+
 macOS on Apple Silicon:
 
 ```sh
@@ -67,7 +71,7 @@ an installer-managed link with the direct-install command.
 
 ## Requirements and build
 
-Requires Linux x86_64 and **Git at `/usr/bin/git`**, or macOS on Apple Silicon
+Requires Linux x86_64 or arm64 and **Git at `/usr/bin/git`**, or macOS on Apple Silicon
 with Git. On macOS, use the Git from Xcode or the Command Line Tools, or Homebrew
 Git. Source builds use Rust 1.98.1.
 On macOS, `setup`, `start`, `status`, `finish` and `remove` work. Removal on macOS
@@ -141,8 +145,11 @@ then. Large repositories can still hold at the existing
 file/read/output/deadline limits.
 The packaged binary requires glibc 2.36 or newer. Git is a separate prerequisite.
 Tagged releases publish the qualified x86_64 executable, its full bundle and their
-checksums. Smoke tests prove both contain identical binary bytes. Native x86_64
-and ARM64 CI builds are additional coverage, not supported release artifacts.
+checksums. Smoke tests prove both contain identical binary bytes. They also
+publish the arm64 executable and its checksum, built and tested in the same
+qualification container on an arm64 runner; arm64 has no full bundle. Native
+x86_64 and ARM64 CI builds are additional coverage, not supported release
+artifacts.
 
 Build and test in the disposable qualification container:
 
