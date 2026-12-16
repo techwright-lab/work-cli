@@ -6,8 +6,8 @@
 is required to run it.** Three platforms are supported:
 
 - Linux x86_64, with glibc >=2.36 and Git at `/usr/bin/git`.
-- Linux arm64 (aarch64), with glibc >=2.36 and Git at `/usr/bin/git`, from the
-  release after v0.4.9.
+- Linux arm64 (aarch64), with glibc >=2.36 and Git at `/usr/bin/git`, from
+  v0.4.10.
 - macOS on Apple Silicon, with Git. Use the Git from Xcode or the Command Line
   Tools, or Homebrew Git.
 
@@ -19,6 +19,7 @@ The current release is v0.4.10. Its files are on
 [GitHub Releases](https://github.com/techwright-lab/work-cli/releases/tag/v0.4.10):
 
 - `work-0.4.10-linux-x86_64` - standalone Linux executable.
+- `work-0.4.10-linux-arm64` - standalone Linux arm64 executable.
 - `work-0.4.10-macos-arm64` - standalone macOS executable.
 - A `.sha256` checksum file for each executable.
 
@@ -32,9 +33,9 @@ sha256sum --check work-0.4.10-linux-x86_64.sha256 &&
   work --version
 ```
 
-Linux arm64: releases after v0.4.9 also publish `work-VERSION-linux-arm64` and
-its `.sha256`. Use the same commands with `linux-arm64` in place of
-`linux-x86_64`. Linux arm64 has no full bundle.
+Linux arm64: v0.4.10 is the first release that publishes
+`work-VERSION-linux-arm64` and its `.sha256`. Use the same commands with
+`linux-arm64` in place of `linux-x86_64`. Linux arm64 has no full bundle.
 
 macOS on Apple Silicon:
 
@@ -61,7 +62,7 @@ use the helper for an installer-managed `work` link instead of overwriting it.
 
 Standalone assets become available after their version is published, not when a
 PR opens. Releases from v0.2.0 have standalone Linux x86_64 assets; macOS assets
-start at v0.4.0, and Linux arm64 assets after v0.4.9. Earlier releases already
+start at v0.4.0, and Linux arm64 assets at v0.4.10. Earlier releases already
 contain the same native executable at `bin/work` inside
 `work-cli-VERSION-linux-x86_64.tar.gz`: verify that archive's sidecar, extract
 it and install `bin/work`. No clone or Python is needed for that

@@ -25,7 +25,7 @@ sha256sum --check work-0.4.10-linux-x86_64.sha256 &&
 ```
 
 Linux arm64: the same commands with `linux-arm64` in place of `linux-x86_64`.
-Releases after v0.4.9 publish `work-VERSION-linux-arm64`; v0.4.9 and earlier
+Releases from v0.4.10 publish `work-VERSION-linux-arm64`; v0.4.9 and earlier
 have no Linux arm64 binary.
 
 macOS on Apple Silicon:
