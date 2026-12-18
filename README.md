@@ -364,7 +364,30 @@ Capacity is released only after native Git removal and verified absence. If an
 interruption leaves a recorded successful native result, repeat `remove` to
 reconcile capacity. If the native outcome is unknown, the checkout remains
 charged and removal will not replay. `status` reports that hold for manual
-investigation. A recreated destination is never removed by recovery.
+investigation.
+
+Work deletes a folder at the destination with no `.git` of its own in two
+cases only, and runs no Git command in it:
+
+- **Git stopped half way.** The removal recorded its intent, Git no longer
+  lists the folder, and the folder is there with no `.git`, with the files
+  that Git could not delete. When its device and inode are those of the
+  folder that the start made, the preview lists the rest in `leftover` (a
+  count and the first ten paths), and `--confirm-stopped` deletes it, checks
+  its absence and records the removal, as Git would have.
+- **A removed checkout's folder is on disk again.** When the parent of the
+  destination is the folder of the removal record (device and inode), the
+  destination is a folder on the same device and no mount point, it has no
+  `.git` entry, and Git does not list it, the preview lists it in
+  `leftover`, and `--confirm-stopped` deletes it with `outcome` `removed`.
+  The charge, the history and the events of the checkout do not change.
+
+Work deletes each entry of the folder, follows no symbolic link, gives a
+folder with no write bit that bit first (counted in `made_writable`), and
+does not enter a folder on another device or a mount point. Any other folder
+at the destination, for example a new folder where Git stopped half way, a
+folder with a `.git`, or one whose parent was replaced, refuses with
+`not_checkout` and stays.
 
 ### Removal on macOS
 
@@ -391,8 +414,9 @@ checkout is still present, Work runs the removal again with the same record.
 A commit made in the checkout since then must be on a branch. If it is not, for
 example after a commit on a detached HEAD, Work names it and keeps the charge.
 Put it on a branch, then run the same command again. Work also refuses if the
-checkout's identity or its finish record changed. Any other state keeps the
-charge and you correct it by hand.
+checkout's identity or its finish record changed. If Git stopped half way and
+left the folder with no `.git`, Work deletes the rest as described above. Any
+other state keeps the charge and you correct it by hand.
 
 A per-worktree ref that names a tag is preserved through its commit. A
 per-worktree ref that names no commit, for example a tree, refuses the removal.
