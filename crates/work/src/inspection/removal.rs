@@ -1558,7 +1558,7 @@ mod tests {
     }
     /// Whether the repository of `f` lists a worktree at `path`.
     #[cfg(not(target_os = "macos"))]
-    fn listed(f: &ManagedFixture, path: &Path) -> bool {
+    fn git_lists(f: &ManagedFixture, path: &Path) -> bool {
         let listed = Command::new("git")
             .current_dir(&f.repo)
             .args(["worktree", "list", "--porcelain"])
@@ -1651,7 +1651,7 @@ mod tests {
             serde_json::json!(["__pycache__/", "build/"])
         );
         assert!(!path.exists());
-        assert!(!listed(&f, &path));
+        assert!(!git_lists(&f, &path));
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
     }
     /// With the option, Git's own check still refuses a modified and an
