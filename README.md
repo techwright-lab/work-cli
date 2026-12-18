@@ -322,6 +322,13 @@ branch checked out: detached checkouts and branch changes are unsupported and
 retain their work and charge. `work inspect UUID`
 helps investigate content holds. There is no force flag or recursive fallback.
 
+Before its first Git command in a checkout's folder, each removal checks that
+the folder is the checkout of its store (Git, stopped at the folder by
+`GIT_CEILING_DIRECTORIES`, finds its own `.git` with the recorded path and Git
+folders, and the repository lists it); a folder that fails, for example one
+whose `.git` is gone, refuses with `not_checkout`, and its files and the charge
+stay.
+
 On Linux, the inspection also reads the repository's Git directory. It accepts
 the symbolic ref `refs/remotes/<remote>/HEAD` that `git clone` writes. It refuses
 other symbolic refs and hard-linked files. `git clone` of a local path hard-links
@@ -456,9 +463,9 @@ behavior above.
   charged checkouts, for `capacity`). `retry` is `true` when the same command
   can succeed later with no other change. The codes are `locked`, `in_flight`
   and `changed` (retry), and `not_found`, `unfinished`, `capacity`, `dirty`,
-  `private_git`, `inspection_incomplete`, `outcome_unknown`, `collision`,
-  `invalid_request`, `repository`, `config`, `outcome_conflict` and `held`
-  (any other refusal).
+  `private_git`, `not_checkout`, `inspection_incomplete`, `outcome_unknown`,
+  `collision`, `invalid_request`, `repository`, `config`, `outcome_conflict`
+  and `held` (any other refusal).
 
 ## Existing installations
 

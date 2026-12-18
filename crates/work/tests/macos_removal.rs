@@ -375,12 +375,17 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     let preview = f.json(&["remove", "held"]);
     assert_eq!(preview["outcome"], "preview");
     assert_eq!(preview["charge_retained"], true);
+    // A folder that the failed start left is not the checkout of the store, so
+    // removal deletes nothing in it.
     fs::create_dir_all(&path).unwrap();
     let left = f.work(&["remove", "held", "--confirm-stopped"]);
     assert!(!left.status.success());
     assert!(String::from_utf8(left.stderr)
         .unwrap()
-        .contains("left the folder"));
+        .contains("is not the checkout of this store"));
+    assert!(String::from_utf8(left.stdout)
+        .unwrap()
+        .contains(r#""reason_code":"not_checkout""#));
     assert!(path.is_dir());
     assert_eq!(f.charged(), 1);
     fs::remove_dir(&path).unwrap();

@@ -29,6 +29,9 @@ pub(crate) struct Charged {
 
 /// The reason codes, with the texts that give them. The first match wins.
 const CODES: &[(&str, &[&str])] = &[
+    // First: the refusal names what failed, and that text can hold another
+    // code's words.
+    ("not_checkout", &["is not the checkout of this store"]),
     ("locked", &["locked by another work command"]),
     ("in_flight", &["checkout operations in flight"]),
     ("not_found", &["no single checkout matches"]),
@@ -200,6 +203,18 @@ mod tests {
             (
                 "finish refused: the task was finished earlier with outcome failed",
                 "outcome_conflict",
+                false,
+            ),
+            (
+                "the folder /w/x is not the checkout of this store (Git backlink mismatch); \
+                 work deletes nothing in it; capacity held",
+                "not_checkout",
+                false,
+            ),
+            (
+                "the folder /w/x is not the checkout of this store (Git binding changed \
+                 before identity dispatch); work deletes nothing in it; capacity held",
+                "not_checkout",
                 false,
             ),
             ("remove held: lifecycle context changed", "changed", true),

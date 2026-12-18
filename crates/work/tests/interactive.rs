@@ -332,13 +332,17 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
         args.extend(refused);
         assert!(!command(&f, &args).status.success(), "{refused:?}");
     }
-    // A folder that the failed start left is the operator's to dispose of.
+    // A folder that the failed start left is the operator's to dispose of: it
+    // is not the checkout of the store, so removal deletes nothing in it.
     std::fs::create_dir_all(&path).unwrap();
     let left = command(&f, &["remove", "held", "--confirm-stopped"]);
     assert!(!left.status.success());
     assert!(String::from_utf8(left.stderr)
         .unwrap()
-        .contains("left the folder"));
+        .contains("is not the checkout of this store"));
+    assert!(String::from_utf8(left.stdout)
+        .unwrap()
+        .contains(r#""reason_code":"not_checkout""#));
     assert!(path.is_dir());
     assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
     std::fs::remove_dir(&path).unwrap();

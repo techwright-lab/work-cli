@@ -15,6 +15,9 @@ use crate::{allocate::Allocation, git::GitInvocation as Invocation};
 
 // The inspection runner cannot reap on Darwin: killpg on a group whose leader
 // has exited fails with EPERM. Use the bounded runner that start and finish use.
+// A run in a folder gets the parent of the folder in GIT_CEILING_DIRECTORIES:
+// Git then fails in a folder with no `.git` of its own, and never answers for
+// a repository above it.
 fn run_with(
     invocation: &Invocation,
     cwd: Option<&Path>,
@@ -28,6 +31,9 @@ fn run_with(
     let command = binding
         .command(std::iter::empty::<&str>(), |command| {
             git_profile(command, cwd);
+            if let Some(ceiling) = cwd.and_then(Path::parent) {
+                command.env("GIT_CEILING_DIRECTORIES", ceiling);
+            }
             environment(command);
             command.args(args);
         })
@@ -617,6 +623,9 @@ pub(crate) fn command(
     // The budget's deadline covers only record and publish, never a Git run.
     let (operation, record) = match history(&store, checkout)? {
         None => {
+            if present(a)? {
+                own_checkout(invocation, a)?;
+            }
             let observed = observe(invocation, a, &excludes, discard)?;
             let roots = roots(invocation, a)?;
             if no_preserve {
@@ -695,6 +704,7 @@ pub(crate) fn command(
                         ));
                     }
                 }
+                own_checkout(invocation, a)?;
                 let observed = observe(invocation, a, &excludes, discard)?;
                 on_branches(invocation, a, &h.record.roots)?;
                 if !confirmed {
