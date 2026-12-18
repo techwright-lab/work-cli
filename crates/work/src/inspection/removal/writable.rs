@@ -2,7 +2,9 @@
 //! removes it. `git worktree remove` cannot delete an entry of a folder with no
 //! write bit (a Go module cache makes each of its folders read-only): it stops
 //! half way, after it deleted the registration, and leaves the folder with no
-//! `.git`. Each removal gives that bit first, after its checks and its intent.
+//! `.git`. Each removal gives that bit first, after its checks: on the path
+//! of `simple.rs` after its intent, whose repeat continues; on the Linux path
+//! before its intent, which allows no replay; a held release has no intent.
 //!
 //! The walk opens each folder relative to its parent with no link followed,
 //! does not enter a folder on another device or a folder named `.git`, and

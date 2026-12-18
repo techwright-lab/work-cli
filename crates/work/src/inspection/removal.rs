@@ -721,6 +721,10 @@ pub(crate) fn command(
     if !no_preserve {
         preserve(a, &roots, &mut first.budget)?;
     }
+    // Before the intent, so that a folder whose mode work cannot change
+    // refuses with no intent recorded, and the same command can run again;
+    // before the final collection, whose census holds the modes it gives.
+    let made_writable = writable::make_writable(&a.destination)?;
     // Our create-only refs changed common administration. Start a fresh retained
     // collection; do not waive the earlier collector's change detection.
     let (mut final_capture, final_roots) =
@@ -784,7 +788,6 @@ pub(crate) fn command(
     checked(common.revalidate(&store))?;
     checked(guard.revalidate(&store))?;
     checked(physical.recheck(b)).map_err(|e| format!("retained physical recheck: {e}"))?;
-    let made_writable = writable::make_writable(&a.destination)?;
     let identity = identity(a)?;
     checked(git_success(
         None,
@@ -1960,6 +1963,29 @@ mod tests {
         assert!(!path.exists());
         assert!(!git_lists(&f, &path));
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    /// On the Linux path the walk runs before the intent, which allows no
+    /// replay: a folder that it refuses leaves no intent, so the same command
+    /// can run again. At the intent, the folder has the write bit already.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_linux_path_gives_the_write_bit_before_its_intent() {
+        let f = ManagedFixture::new("sha1", "2");
+        let path = f.allocation.destination.clone();
+        std::fs::create_dir(path.join("docs")).unwrap();
+        std::fs::write(path.join("docs/a"), "a\n").unwrap();
+        f.git(&["add", "docs"].map(std::ffi::OsStr::new));
+        f.git(&["commit", "-q", "-m", "docs"].map(std::ffi::OsStr::new));
+        json(invoke(&f, &["finish", "inspection"], None));
+        chmod(&path.join("docs"), 0o555);
+        let interrupted = invoke(
+            &f,
+            &["remove", "inspection", "--confirm-stopped"],
+            Some("after_intent"),
+        );
+        assert!(!interrupted.status.success(), "{interrupted:?}");
+        assert_eq!(mode_of(&path.join("docs")), 0o755);
+        assert!(path.join(".git").is_file());
     }
     /// The release of a held checkout that was ready once.
     #[test]
