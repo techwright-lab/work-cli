@@ -502,6 +502,20 @@ mod tests {
         );
     }
 
+    /// A mount point is told by its mount, not by its device: `/proc` is the
+    /// root of a mount on each Linux, and a folder of a temporary folder is
+    /// not.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_mount_point_is_known() {
+        let open =
+            |path: &Path| rfs::openat(rfs::CWD, path, writable::FOLDER, Mode::empty()).unwrap();
+        assert!(mount_root(&open(Path::new("/proc"))).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("folder")).unwrap();
+        assert!(!mount_root(&open(&temp.path().join("folder"))).unwrap());
+    }
+
     /// The first ten paths are listed, and the count has each entry.
     #[test]
     fn the_first_ten_paths_are_listed() {
