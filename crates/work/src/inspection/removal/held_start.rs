@@ -167,20 +167,6 @@ fn unused(
     }
     Ok(())
 }
-/// The first file of the private Git folder `dir` that removal does not accept.
-fn private_artifact(dir: &Path) -> Result<Option<std::ffi::OsString>> {
-    let folder =
-        std::fs::read_dir(dir).map_err(|e| format!("private Git folder: {e}; capacity held"))?;
-    for entry in folder {
-        let name = entry
-            .map_err(|e| format!("private Git folder: {e}; capacity held"))?
-            .file_name();
-        if !accepted_private(name.as_bytes(), || empty_file(&dir.join(&name)))? {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
-}
 /// What the release of a checkout that was ready once keeps and loses.
 #[derive(Default)]
 struct Used {
@@ -242,55 +228,6 @@ fn used(
         unpreserved,
         excludes,
     })
-}
-/// The commits that ORIG_HEAD and the reflog of HEAD in the private Git
-/// folder `private` name, and that no ref and none of `roots` holds: Git
-/// deletes their last names with the folder. Up to ten, then `...`.
-fn lost(
-    invocation: &crate::git::GitInvocation,
-    private: &Path,
-    common: &str,
-    roots: &[String],
-) -> Result<Vec<String>> {
-    let read = |name: &str| match std::fs::read_to_string(private.join(name)) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("private Git folder: {e}; capacity held")),
-    };
-    let mut named = BTreeSet::new();
-    for oid in read("ORIG_HEAD")?.split_whitespace().take(1).chain(
-        read("logs/HEAD")?
-            .lines()
-            .flat_map(|line| line.split(' ').take(2)),
-    ) {
-        if !oid.bytes().all(|c| c == b'0') {
-            named.insert(simple::object_id(oid)?);
-        }
-    }
-    if named.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut args = vec![
-        "--git-dir",
-        common,
-        "rev-list",
-        "--ignore-missing",
-        "--max-count=11",
-    ];
-    args.extend(named.iter().map(String::as_str));
-    args.extend(["--not", "--all"]);
-    args.extend(roots.iter().map(String::as_str));
-    let output = simple::success(invocation, None, "git rev-list", &args)?;
-    let mut commits: Vec<String> = String::from_utf8(output)
-        .map_err(|_| "invalid Git object id")?
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
-    if commits.len() > 10 {
-        commits.truncate(10);
-        commits.push("...".into());
-    }
-    Ok(commits)
 }
 #[derive(Clone, Copy)]
 enum Shown {

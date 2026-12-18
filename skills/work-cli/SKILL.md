@@ -60,6 +60,12 @@ task completion, stopped-writer confirmation and removal as separate decisions.
    On macOS, Git refuses a checkout with modified or untracked files. The preview
    lists ignored files in `ignored_files`; removal deletes them, so report them
    before confirmation. Files in the user's global Git excludes count as ignored.
+   On Linux, ignored files hold the checkout. A caller with no person present
+   (an automation that treats build output as not work) can give
+   `--delete-ignored` to both the preview and the confirmed removal: modified
+   and untracked files still refuse, Git deletes the ignored files listed in
+   `ignored_files`, and `unpreserved_commits` names the commits that only the
+   private reflog held. Without it, report the hold.
    The branch stays in the repository, with a preserved ref for the checkout's
    last commit and for each commit that a per-worktree ref names.
 4. Require explicit operator confirmation that relevant agents, editors and jobs

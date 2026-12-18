@@ -3,6 +3,9 @@
 //! deletes ignored files silently, so the preview lists them first. With
 //! `--discard` (on Linux and macOS) the caller accepts the loss of local
 //! content: Work records what it deletes, then Git removes with `--force`.
+//! With `--delete-ignored` on Linux the caller says that ignored files are not
+//! work: removal takes this path, checks the private Git folder as the Linux
+//! inspection does, and lists the commits that only the private reflog names.
 use super::*;
 use crate::removal_journal::{Discarded, Listed};
 
@@ -239,18 +242,60 @@ fn discarded(invocation: &Invocation, a: &Allocation, excludes: &[String]) -> Re
         private_git: Listed::new(private),
     })
 }
+/// What this removal deletes or loses beside the preserved commits.
+#[derive(Default)]
+struct Observed {
+    ignored: Vec<String>,
+    /// With `--delete-ignored`: the commits that only the private reflog or
+    /// ORIG_HEAD name.
+    unpreserved: Vec<String>,
+    discarded: Option<Discarded>,
+}
 /// The content check of this removal: Git's refusal, or the caller's discard.
+/// With `delete_ignored`, a file of the private Git folder that removal does
+/// not accept refuses too.
 fn observe(
     invocation: &Invocation,
     a: &Allocation,
     excludes: &[String],
     discard: bool,
-) -> Result<(Vec<String>, Option<Discarded>)> {
+    delete_ignored: bool,
+) -> Result<Observed> {
     if discard {
-        Ok((Vec::new(), Some(discarded(invocation, a, excludes)?)))
-    } else {
-        Ok((clean(invocation, a, excludes)?, None))
+        return Ok(Observed {
+            discarded: Some(discarded(invocation, a, excludes)?),
+            ..Observed::default()
+        });
     }
+    let ignored = clean(invocation, a, excludes)?;
+    if delete_ignored {
+        let private = &identity(a)?.private_git_dir;
+        if let Some(name) = private_artifact(private)? {
+            return Err(unsupported_private(private, name.as_bytes()));
+        }
+    }
+    Ok(Observed {
+        ignored,
+        ..Observed::default()
+    })
+}
+/// With `delete_ignored`: the commits that only the private reflog or
+/// ORIG_HEAD name, which Git deletes with the private Git folder.
+fn unpreserved(
+    invocation: &Invocation,
+    a: &Allocation,
+    roots: &[String],
+    delete_ignored: bool,
+) -> Result<Vec<String>> {
+    if !delete_ignored {
+        return Ok(Vec::new());
+    }
+    let identity = identity(a)?;
+    let common = identity
+        .common_git_dir
+        .to_str()
+        .ok_or("unsupported common path")?;
+    lost(invocation, &identity.private_git_dir, common, roots)
 }
 pub(super) fn object_id(text: &str) -> Result<String> {
     if !matches!(text.len(), 40 | 64)
@@ -339,25 +384,35 @@ fn on_branches(invocation: &Invocation, a: &Allocation, preserved: &[String]) ->
     }
     Ok(())
 }
-fn preview(
-    a: &Allocation,
-    roots: &[String],
-    (ignored, discarded): (Vec<String>, Option<Discarded>),
-) -> Report {
+fn preview(a: &Allocation, roots: &[String], observed: Observed, delete_ignored: bool) -> Report {
     let mut preview = report(a.checkout, a.destination.clone(), roots, false);
-    if discarded.is_some() {
+    if observed.discarded.is_some() {
         preview.next_action = "removal deletes the local content counted in discarded; stop all agents and editors, then repeat with --confirm-stopped --discard";
-    } else if !ignored.is_empty() {
+    } else if delete_ignored {
+        preview.next_action = "removal deletes the ignored files listed in ignored_files and loses the commits in unpreserved_commits; stop all agents and editors, then repeat with --confirm-stopped --delete-ignored";
+    } else if !observed.ignored.is_empty() {
         preview.next_action = "removal deletes the ignored files listed; stop all agents and editors, then repeat with --confirm-stopped";
     }
-    preview.ignored_files = ignored;
-    preview.discarded = discarded;
+    preview.ignored_files = observed.ignored;
+    preview.unpreserved_commits = observed.unpreserved;
+    preview.discarded = observed.discarded;
     preview
 }
-fn removed(a: &Allocation, record: &Record, branch: Option<BranchResult>) -> Report {
+/// The report of a removal; with `--delete-ignored` it names what this run saw
+/// Git delete.
+fn removed(
+    a: &Allocation,
+    record: &Record,
+    branch: Option<BranchResult>,
+    observed: Observed,
+) -> Report {
     let mut removed = report(a.checkout, a.destination.clone(), preserved(record), true);
     removed.discarded = record.discarded.clone();
     removed.branch = branch;
+    if record.delete_ignored {
+        removed.ignored_files = observed.ignored;
+        removed.unpreserved_commits = observed.unpreserved;
+    }
     removed
 }
 /// With `--no-preserve`: each commit to keep must be on a remote-tracking ref.
@@ -595,7 +650,10 @@ pub(crate) fn command(
         discard,
         delete_branch,
         no_preserve,
+        delete_ignored,
     } = options;
+    // On macOS ignored files go without the option, and --discard deletes them.
+    let delete_ignored = delete_ignored && !discard && cfg!(not(target_os = "macos"));
     invocation
         .configure(config.git_path.clone())
         .map_err(|_| "Git selector changed")?;
@@ -621,25 +679,27 @@ pub(crate) fn command(
     ))?;
     let excludes = excludes(invocation)?;
     // The budget's deadline covers only record and publish, never a Git run.
-    let (operation, record) = match history(&store, checkout)? {
+    let (operation, record, observed) = match history(&store, checkout)? {
         None => {
             if present(a)? {
                 own_checkout(invocation, a)?;
             }
-            let observed = observe(invocation, a, &excludes, discard)?;
+            let mut observed = observe(invocation, a, &excludes, discard, delete_ignored)?;
             let roots = roots(invocation, a)?;
+            observed.unpreserved = unpreserved(invocation, a, &roots, delete_ignored)?;
             if no_preserve {
                 on_remotes(invocation, a, &roots)?;
             }
             if !confirmed {
                 let shown: &[String] = if no_preserve { &[] } else { &roots };
-                return Ok(preview(a, shown, observed));
+                return Ok(preview(a, shown, observed, delete_ignored));
             }
             let mut b = Budget::with_git(invocation);
             let mut record = record(&store, a, roots, &mut b)?;
-            record.discarded = observed.1;
+            record.discarded = observed.discarded.take();
             record.delete_branch = delete_branch.then(|| a.request.branch.clone()).flatten();
             record.no_preserve = no_preserve;
+            record.delete_ignored = delete_ignored;
             if no_preserve {
                 on_remotes(invocation, a, &record.roots)?;
             } else {
@@ -651,7 +711,7 @@ pub(crate) fn command(
             publish(
                 &mut store, &guard, a, operation, &record, "intent", None, &mut b,
             )?;
-            (operation, record)
+            (operation, record, observed)
         }
         Some(h) if h.phase == "intent" => match (present(a)?, registered(invocation, a)?) {
             (false, false) => {
@@ -685,7 +745,7 @@ pub(crate) fn command(
                     None,
                     &mut b,
                 )?;
-                return Ok(removed(a, &h.record, branch));
+                return Ok(removed(a, &h.record, branch, Observed::default()));
             }
             (true, true) => {
                 for (given, recorded, option) in [
@@ -696,6 +756,7 @@ pub(crate) fn command(
                         "--delete-branch",
                     ),
                     (no_preserve, h.record.no_preserve, "--no-preserve"),
+                    (delete_ignored, h.record.delete_ignored, "--delete-ignored"),
                 ] {
                     if given != recorded {
                         return Err(format!(
@@ -705,16 +766,18 @@ pub(crate) fn command(
                     }
                 }
                 own_checkout(invocation, a)?;
-                let observed = observe(invocation, a, &excludes, discard)?;
+                let mut observed = observe(invocation, a, &excludes, discard, delete_ignored)?;
                 on_branches(invocation, a, &h.record.roots)?;
+                observed.unpreserved = unpreserved(invocation, a, &h.record.roots, delete_ignored)?;
                 if !confirmed {
-                    return Ok(preview(a, preserved(&h.record), observed));
+                    return Ok(preview(a, preserved(&h.record), observed, delete_ignored));
                 }
                 let roots = h.record.roots.clone();
                 let mut fresh = record(&store, a, roots, &mut Budget::with_git(invocation))?;
                 fresh.discarded = h.record.discarded.clone();
                 fresh.delete_branch = h.record.delete_branch.clone();
                 fresh.no_preserve = h.record.no_preserve;
+                fresh.delete_ignored = h.record.delete_ignored;
                 if fresh != h.record {
                     return Err("checkout changed since the interrupted removal; capacity held; correct it by hand".into());
                 }
@@ -723,7 +786,7 @@ pub(crate) fn command(
                 } else {
                     preserve_head(invocation, a, &h.record.roots)?;
                 }
-                (h.operation, h.record)
+                (h.operation, h.record, observed)
             }
             _ => {
                 return Err("checkout directory and Git registration disagree after an interrupted removal; capacity held; correct it by hand".into());
@@ -754,7 +817,7 @@ pub(crate) fn command(
                     &mut b,
                 )?;
             }
-            return Ok(removed(a, &h.record, branch));
+            return Ok(removed(a, &h.record, branch, Observed::default()));
         }
     };
     #[cfg(test)]
@@ -783,5 +846,5 @@ pub(crate) fn command(
     publish(
         &mut store, &guard, a, operation, &record, "removed", None, &mut b,
     )?;
-    Ok(removed(a, &record, branch))
+    Ok(removed(a, &record, branch, observed))
 }

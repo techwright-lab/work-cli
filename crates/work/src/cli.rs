@@ -104,6 +104,9 @@ enum Command {
         /// Add no preserved ref; refuse unless each commit to keep is on a remote-tracking ref
         #[arg(long)]
         no_preserve: bool,
+        /// State that the ignored files are not work: Git deletes them with the checkout; modified and untracked files still refuse
+        #[arg(long)]
+        delete_ignored: bool,
         #[command(flatten)]
         wait: Wait,
     },
@@ -402,6 +405,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
             discard,
             delete_branch,
             no_preserve,
+            delete_ignored,
             wait,
         } => {
             let locked = |reason: &String| reason == crate::inspection::removal::LOCKED;
@@ -422,6 +426,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                             discard,
                             delete_branch,
                             no_preserve,
+                            delete_ignored,
                         },
                     )
                 })
