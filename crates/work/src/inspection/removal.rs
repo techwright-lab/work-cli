@@ -258,6 +258,51 @@ fn identity(a: &crate::allocate::Allocation) -> Result<&crate::identity::Checkou
         .as_ref()
         .ok_or_else(|| "missing checkout identity".into())
 }
+/// The refusal for a folder at the destination of `a` that is not the
+/// checkout of the record; `failed` names the check that failed.
+fn not_checkout(a: &crate::allocate::Allocation, failed: &str) -> String {
+    format!(
+        "the folder {} is not the checkout of this store ({failed}); work deletes nothing in it; capacity held",
+        a.destination.display()
+    )
+}
+/// The identity of the folder at the destination of `a` when it is the
+/// checkout of the record: its inspection succeeds with Git stopped at the
+/// folder (no symbolic link, `--show-toplevel` is the folder itself, the back
+/// link of its private Git folder names its `.git`), its path, private Git
+/// folder and common Git folder are those of the record, and Git of the common
+/// Git folder lists it. Each removal calls it after the guard and before its
+/// first Git command in a folder that is there; a folder that fails refuses
+/// with `not_checkout`.
+fn own_checkout(
+    invocation: &crate::git::GitInvocation,
+    a: &crate::allocate::Allocation,
+) -> Result<crate::identity::CheckoutIdentity> {
+    let recorded = a
+        .identity
+        .as_ref()
+        .ok_or_else(|| not_checkout(a, "the record has no checkout identity"))?;
+    let current =
+        crate::identity::CheckoutIdentity::inspect_folder_with_git(invocation, &a.destination)
+            .map_err(|e| not_checkout(a, &e.to_string()))?;
+    let failed = if current.path != recorded.path {
+        "its path is not the path of the record"
+    } else if current.private_git_dir != recorded.private_git_dir {
+        "its .git names another private Git folder"
+    } else if current.common_git_dir != recorded.common_git_dir {
+        "its common Git folder is not that of the record"
+    } else {
+        let common = recorded
+            .common_git_dir
+            .to_str()
+            .ok_or("unsupported common path")?;
+        if simple::registered_in(invocation, common, &a.destination)? {
+            return Ok(current);
+        }
+        "Git of the common Git folder does not list it"
+    };
+    Err(not_checkout(a, failed))
+}
 fn record(
     store: &Store,
     a: &crate::allocate::Allocation,
@@ -565,6 +610,9 @@ pub(crate) fn command(
             branch,
             ..report(checkout, a.destination.clone(), preserved(&h.record), true)
         });
+    }
+    if simple::present(a)? {
+        own_checkout(invocation, a)?;
     }
     let (mut first, roots) =
         clean(invocation, &mut store, checkout).map_err(|e| format!("initial collection: {e}"))?;
@@ -1203,6 +1251,234 @@ mod tests {
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
         let again = json(invoke(&f, &["remove", "held", "--confirm-stopped"], None));
         assert_eq!(again["outcome"], "released");
+    }
+    /// The JSON line of a refusal.
+    #[track_caller]
+    fn refusal(output: Output) -> serde_json::Value {
+        assert!(!output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        serde_json::from_str(
+            stdout
+                .lines()
+                .find(|line| line.starts_with('{'))
+                .expect("JSON refusal"),
+        )
+        .unwrap()
+    }
+    /// Each file, folder and link below `dir`, with its bytes.
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                let bytes = if kind.is_dir() {
+                    folders.push(path.clone());
+                    b"/".to_vec()
+                } else if kind.is_symlink() {
+                    std::fs::read_link(&path)
+                        .unwrap()
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    std::fs::read(&path).unwrap()
+                };
+                found.insert(path, bytes);
+            }
+        }
+        found
+    }
+    /// How the folder of a checkout stops being its checkout.
+    #[derive(Clone, Copy, Debug)]
+    enum Lost {
+        /// Its `.git` file is gone, and the root above it is a Git repository.
+        Gone,
+        /// Its `.git` names the private Git folder of another checkout of the
+        /// same repository.
+        Other,
+    }
+    fn lose(f: &ManagedFixture, path: &Path, lost: Lost) {
+        let git = |cwd: &Path, args: &[&str]| {
+            crate::inspection::fixture::git(
+                cwd,
+                &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
+            )
+        };
+        std::fs::remove_file(path.join(".git")).unwrap();
+        match lost {
+            Lost::Gone => {
+                git(&f.root, &["init", "-q"]);
+                git(&f.root, &["commit", "-q", "--allow-empty", "-m", "home"]);
+            }
+            Lost::Other => {
+                let other = f.temp.path().join("other");
+                git(
+                    &f.repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "other",
+                        other.to_str().unwrap(),
+                    ],
+                );
+                let private = Command::new("git")
+                    .current_dir(&other)
+                    .args(["rev-parse", "--absolute-git-dir"])
+                    .output()
+                    .unwrap();
+                assert!(private.status.success(), "{private:?}");
+                let private = String::from_utf8(private.stdout).unwrap();
+                std::fs::write(path.join(".git"), format!("gitdir: {private}")).unwrap();
+            }
+        }
+    }
+    /// Each of `commands` refuses with `not_checkout` for the folder `path`,
+    /// and no file of the root, the repository or another checkout changes.
+    #[track_caller]
+    fn refuses_not_checkout(f: &ManagedFixture, path: &Path, commands: &[&[&str]], lost: Lost) {
+        let kept = || {
+            let mut kept = tree(&f.root);
+            kept.extend(tree(&f.repo));
+            if f.temp.path().join("other").exists() {
+                kept.extend(tree(&f.temp.path().join("other")));
+            }
+            kept
+        };
+        let before = kept();
+        let charged = json(invoke(f, &["status", "--json"], None))["charged"].clone();
+        for args in commands {
+            let refused = refusal(invoke(f, args, None));
+            assert_eq!(
+                refused["reason_code"], "not_checkout",
+                "{lost:?} {args:?}: {refused}"
+            );
+            let reason = refused["reason"].as_str().unwrap();
+            assert!(
+                reason.contains(&format!(
+                    "the folder {} is not the checkout of this store (",
+                    path.display()
+                )) && reason.contains("); work deletes nothing in it; capacity held"),
+                "{lost:?} {args:?}: {reason}"
+            );
+            assert_eq!(refused["retry"], false);
+        }
+        assert!(before == kept(), "{lost:?}: a file changed");
+        assert!(path.join("notes").is_file(), "{lost:?}");
+        assert_eq!(
+            json(invoke(f, &["status", "--json"], None))["charged"],
+            charged
+        );
+    }
+    /// The Linux inspection path: a finished checkout whose folder is not its
+    /// checkout refuses before the first collection, and its files stay.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_linux_path_refuses_a_folder_that_is_not_the_checkout() {
+        for lost in [Lost::Gone, Lost::Other] {
+            let f = ManagedFixture::new("sha1", "2");
+            json(invoke(&f, &["finish", "inspection"], None));
+            let path = f.allocation.destination.clone();
+            std::fs::write(path.join("notes"), "work\n").unwrap();
+            lose(&f, &path, lost);
+            refuses_not_checkout(
+                &f,
+                &path,
+                &[
+                    &["remove", "inspection"],
+                    &["remove", "inspection", "--confirm-stopped"],
+                ],
+                lost,
+            );
+        }
+    }
+    /// The path of `--discard` (the path of simple.rs): no `git status` answers
+    /// for the folder, and nothing is deleted.
+    #[test]
+    fn the_discard_path_refuses_a_folder_that_is_not_the_checkout() {
+        for lost in [Lost::Gone, Lost::Other] {
+            #[cfg(target_os = "macos")]
+            let f = ManagedFixture::recovery("sha1", "2");
+            #[cfg(not(target_os = "macos"))]
+            let f = ManagedFixture::new("sha1", "2");
+            json(invoke(&f, &["finish", "inspection"], None));
+            let path = f.allocation.destination.clone();
+            std::fs::write(path.join("notes"), "work\n").unwrap();
+            lose(&f, &path, lost);
+            // On macOS a removal without --discard takes this path too.
+            let commands: &[&[&str]] = &[
+                &["remove", "inspection", "--discard"],
+                &["remove", "inspection", "--confirm-stopped", "--discard"],
+                #[cfg(target_os = "macos")]
+                &["remove", "inspection"],
+                #[cfg(target_os = "macos")]
+                &["remove", "inspection", "--confirm-stopped"],
+            ];
+            refuses_not_checkout(&f, &path, commands, lost);
+        }
+    }
+    /// The release of a held checkout: a held start whose folder is not its
+    /// checkout keeps its folder and its charge.
+    #[test]
+    fn the_release_of_a_held_checkout_refuses_a_folder_that_is_not_the_checkout() {
+        for lost in [Lost::Gone, Lost::Other] {
+            #[cfg(target_os = "macos")]
+            let f = ManagedFixture::recovery("sha1", "2");
+            #[cfg(not(target_os = "macos"))]
+            let f = ManagedFixture::new("sha1", "2");
+            let path = held_start(&f, "held");
+            std::fs::write(path.join("notes"), "work\n").unwrap();
+            lose(&f, &path, lost);
+            refuses_not_checkout(
+                &f,
+                &path,
+                &[
+                    &["remove", "held"],
+                    &["remove", "held", "--confirm-stopped"],
+                ],
+                lost,
+            );
+        }
+    }
+    /// Git that removal runs in a destination, and the inspection of the
+    /// destination, never answer for a repository above the folder.
+    #[test]
+    fn git_in_a_destination_stops_at_the_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        crate::inspection::fixture::git(home, &["init", "-q"].map(std::ffi::OsStr::new));
+        let folder = home.join("state");
+        std::fs::create_dir(&folder).unwrap();
+        let invocation = crate::git::GitInvocation::new(None, None);
+        let top = |cwd: &Path| {
+            simple::run(
+                &invocation,
+                Some(cwd),
+                "git rev-parse",
+                &["rev-parse", "--show-toplevel"],
+            )
+            .unwrap()
+        };
+        assert!(top(home).status.success());
+        let output = top(&folder);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("not a git repository"),
+            "{output:?}"
+        );
+        let unbounded =
+            crate::identity::CheckoutIdentity::inspect_with_git(&invocation, &folder).unwrap_err();
+        assert_eq!(unbounded.to_string(), "not a worktree root");
+        let bounded =
+            crate::identity::CheckoutIdentity::inspect_folder_with_git(&invocation, &folder)
+                .unwrap_err();
+        assert!(
+            bounded.to_string().contains("not a git repository"),
+            "{bounded}"
+        );
     }
     #[test]
     fn sha256_local_history_is_preserved() {

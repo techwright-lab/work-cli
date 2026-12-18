@@ -128,45 +128,21 @@ fn history(conn: &rusqlite::Connection, checkout: Uuid) -> Result<History> {
         _ => Err(other("no recorded hold".into())),
     }
 }
-/// The identity of the folder of `a` when it is the checkout that the start
-/// made: Git lists it at its path, with the recorded Git folders.
-fn made(
+/// Whether the folder that the failed start left, `current` (the checkout of
+/// the record, see `own_checkout`), holds no work. Its head is the base commit.
+/// Nothing was done in it: no per-worktree ref, no other file in its private
+/// Git folder, and no changed, untracked or ignored file. Then
+/// `git worktree remove` without force deletes only what the start wrote.
+fn unused(
     invocation: &crate::git::GitInvocation,
     a: &Allocation,
-    common: &str,
-) -> Result<Option<crate::identity::CheckoutIdentity>> {
-    let Some(recorded) = &a.identity else {
-        return Ok(None);
-    };
-    if !simple::registered_in(invocation, common, &a.destination)? {
-        return Ok(None);
-    }
-    let Ok(current) =
-        crate::identity::CheckoutIdentity::inspect_with_git(invocation, &a.destination)
-    else {
-        return Ok(None);
-    };
-    Ok((current.path == recorded.path
-        && current.private_git_dir == recorded.private_git_dir
-        && current.common_git_dir == recorded.common_git_dir
-        && current.common_git_dir == Path::new(common))
-    .then_some(current))
-}
-/// Whether the folder that the failed start left is the checkout that it made,
-/// with no work in it. Git made it: Git lists it at its path, with the recorded
-/// Git folders, and its head is the base commit. Nothing was done in it: no
-/// per-worktree ref, no other file in its private Git folder, and no changed,
-/// untracked or ignored file. Then `git worktree remove` without force deletes
-/// only what the start wrote.
-fn unused(invocation: &crate::git::GitInvocation, a: &Allocation, common: &str) -> Result<()> {
+    current: &crate::identity::CheckoutIdentity,
+) -> Result<()> {
     let left = |what: &str| -> String {
         format!(
             "a start that failed left the folder {} of this held checkout, and {what}: {LEFT}",
             a.destination.display()
         )
-    };
-    let Some(current) = made(invocation, a, common)? else {
-        return Err(left("it is not the checkout that the start made"));
     };
     if current.head != a.base_commit || simple::roots(invocation, a)? != [a.base_commit.clone()] {
         return Err(left(
@@ -216,17 +192,17 @@ struct Used {
     unpreserved: Vec<String>,
     excludes: Vec<String>,
 }
-/// The folder of a held checkout that was ready once, when it is the checkout
-/// that the start made, on its branch, with no modified or untracked file and
-/// no private Git file that removal does not accept: what its release keeps
-/// and loses. Removal supports no detached checkout and no branch change.
-fn used(invocation: &crate::git::GitInvocation, a: &Allocation, common: &str) -> Result<Used> {
-    let Some(current) = made(invocation, a, common)? else {
-        return Err(format!(
-            "the folder {} of this held checkout is not the checkout that its start made: {LEFT}",
-            a.destination.display()
-        ));
-    };
+/// The folder of a held checkout that was ready once, `current` (the checkout
+/// of the record, see `own_checkout`), when it is on its branch, with no
+/// modified or untracked file and no private Git file that removal does not
+/// accept: what its release keeps and loses. Removal supports no detached
+/// checkout and no branch change.
+fn used(
+    invocation: &crate::git::GitInvocation,
+    a: &Allocation,
+    common: &str,
+    current: &crate::identity::CheckoutIdentity,
+) -> Result<Used> {
     if let Some(name) = private_artifact(&current.private_git_dir)? {
         return Err(unsupported_private(
             &current.private_git_dir,
@@ -372,10 +348,17 @@ pub(super) fn command(
     let removed = simple::present(&a)?;
     let mut kept = Vec::new();
     if removed {
+        let current = own_checkout(invocation, &a)?;
+        if current.common_git_dir != Path::new(&common) {
+            return Err(not_checkout(
+                &a,
+                "its common Git folder is not the repository that the checkout charges",
+            ));
+        }
         let found = if recorded == History::ReadyOnce {
-            used(invocation, &a, &common)?
+            used(invocation, &a, &common, &current)?
         } else {
-            unused(invocation, &a, &common)?;
+            unused(invocation, &a, &current)?;
             Used::default()
         };
         if !options.confirmed {

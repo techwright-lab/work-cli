@@ -36,13 +36,16 @@ fn git(
     path: &Path,
     args: &[&std::ffi::OsStr],
 ) -> io::Result<String> {
-    git_within(invocation, path, args, QUERY_TIMEOUT)
+    git_within(invocation, path, args, QUERY_TIMEOUT, None)
 }
+/// One Git call in `path`. With `ceiling`, Git looks for no repository in
+/// `ceiling` or above it (`GIT_CEILING_DIRECTORIES`).
 fn git_within(
     invocation: &crate::git::GitInvocation,
     path: &Path,
     args: &[&std::ffi::OsStr],
     timeout: std::time::Duration,
+    ceiling: Option<&Path>,
 ) -> io::Result<String> {
     let binding = invocation.require()?;
     let command = binding
@@ -72,6 +75,9 @@ fn git_within(
                 ])
                 .args(args)
                 .current_dir(path);
+            if let Some(ceiling) = ceiling {
+                command.env("GIT_CEILING_DIRECTORIES", ceiling);
+            }
         })
         .map_err(|_| hold("Git binding changed before identity dispatch"))?;
     let output = command
@@ -205,10 +211,20 @@ pub(crate) fn query_with_git(
     path: &Path,
     args: &[&str],
 ) -> io::Result<String> {
-    git(
+    query_bounded(invocation, path, args, None)
+}
+fn query_bounded(
+    invocation: &crate::git::GitInvocation,
+    path: &Path,
+    args: &[&str],
+    ceiling: Option<&Path>,
+) -> io::Result<String> {
+    git_within(
         invocation,
         path,
         &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
+        QUERY_TIMEOUT,
+        ceiling,
     )
 }
 /// The same controlled Git call as `query_with_git`, for a call that writes a
@@ -223,6 +239,7 @@ pub(crate) fn write_tree_with_git(
         path,
         &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
         TREE_WRITE_TIMEOUT,
+        None,
     )
 }
 impl CheckoutIdentity {
@@ -233,31 +250,52 @@ impl CheckoutIdentity {
         invocation: &crate::git::GitInvocation,
         path: &Path,
     ) -> io::Result<Self> {
+        Self::inspect_in(invocation, path, false)
+    }
+    /// The same inspection, with Git stopped at the folder: each of its Git
+    /// calls gets the parent of `path` in `GIT_CEILING_DIRECTORIES`, so a folder
+    /// with no `.git` of its own fails, and no repository above it answers.
+    /// Removal inspects its destination this way.
+    pub(crate) fn inspect_folder_with_git(
+        invocation: &crate::git::GitInvocation,
+        path: &Path,
+    ) -> io::Result<Self> {
+        Self::inspect_in(invocation, path, true)
+    }
+    fn inspect_in(
+        invocation: &crate::git::GitInvocation,
+        path: &Path,
+        bounded: bool,
+    ) -> io::Result<Self> {
         if fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(hold("symlink checkout unsupported"));
         }
         let path = path.canonicalize()?;
         let meta = fs::metadata(&path)?;
-        let top = PathBuf::from(query_with_git(
-            invocation,
-            &path,
-            &["rev-parse", "--show-toplevel"],
-        )?)
-        .canonicalize()?;
+        let ceiling = if bounded {
+            Some(
+                path.parent()
+                    .ok_or_else(|| hold("checkout has no parent folder"))?,
+            )
+        } else {
+            None
+        };
+        let query = |args: &[&str]| query_bounded(invocation, &path, args, ceiling);
+        let top = PathBuf::from(query(&["rev-parse", "--show-toplevel"])?).canonicalize()?;
         if top != path {
             return Err(hold("not a worktree root"));
         }
-        let private_git_dir = PathBuf::from(query_with_git(
-            invocation,
-            &path,
-            &["rev-parse", "--path-format=absolute", "--git-dir"],
-        )?)
+        let private_git_dir = PathBuf::from(query(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+        ])?)
         .canonicalize()?;
-        let common_git_dir = PathBuf::from(query_with_git(
-            invocation,
-            &path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?)
+        let common_git_dir = PathBuf::from(query(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ])?)
         .canonicalize()?;
         if private_git_dir != common_git_dir {
             let backlink =
@@ -266,11 +304,7 @@ impl CheckoutIdentity {
             if Path::new(backlink.trim_end_matches('\n')) != path.join(".git") {
                 return Err(hold("Git backlink mismatch"));
             }
-            let registration = query_with_git(
-                invocation,
-                &path,
-                &["worktree", "list", "--porcelain", "-z"],
-            )?;
+            let registration = query(&["worktree", "list", "--porcelain", "-z"])?;
             let expected = format!(
                 "worktree {}",
                 path.to_str()
@@ -281,7 +315,7 @@ impl CheckoutIdentity {
             }
         }
         Ok(Self {
-            head: query_with_git(invocation, &path, &["rev-parse", "HEAD"])?,
+            head: query(&["rev-parse", "HEAD"])?,
             boot_id: boot_identity()?,
             path,
             private_git_dir,
