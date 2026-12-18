@@ -643,7 +643,7 @@ pub(super) fn remove(
 }
 /// Records the removal of an interrupted one whose folder and registration
 /// are gone, as Git would have, and deletes the branch when it was asked.
-fn reconcile(
+pub(super) fn reconcile(
     invocation: &Invocation,
     store: &mut Store,
     guard: &crate::checkout_guard::CheckoutGuard,
@@ -765,24 +765,14 @@ pub(crate) fn command(
                 // Git stopped half way: it deleted the registration and left
                 // the folder, which work deletes when it is the folder of the
                 // record.
-                let found = leftover::find(invocation, a, leftover::Case::HalfWay)?;
-                if !confirmed {
-                    return Ok(leftover::half_way_preview(
-                        a,
-                        preserved(&h.record),
-                        found.leftover,
-                    ));
-                }
-                checked(common.revalidate(&store))?;
-                checked(guard.revalidate(&store))?;
-                let (leftover, made_writable) = found.delete()?;
-                gone(invocation, a)?;
-                let branch = reconcile(invocation, &mut store, &guard, a, &h)?;
-                return Ok(Report {
-                    made_writable,
-                    leftover: Some(leftover),
-                    ..removed(a, &h.record, branch, Observed::default())
-                });
+                return leftover::half_way(
+                    invocation,
+                    (&mut store, &guard, &mut common),
+                    a,
+                    &h,
+                    confirmed,
+                    || gone(invocation, a),
+                );
             }
             (true, true) => {
                 for (given, recorded, option) in [

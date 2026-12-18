@@ -361,13 +361,43 @@ impl Found {
     }
 }
 
-/// The preview of a removal that Git stopped half way.
-pub(super) fn half_way_preview(a: &Allocation, roots: &[String], leftover: Leftover) -> Report {
-    Report {
-        next_action: "Git stopped half way in an earlier removal of this checkout and left the files listed in leftover; removal deletes them; stop all agents and editors, then repeat with --confirm-stopped",
-        leftover: Some(leftover),
-        ..report(a.checkout, a.destination.clone(), roots, false)
+/// A removal that Git stopped half way: the preview, or with `confirmed` the
+/// delete of the rest, the check `absent` of the folder and its registration,
+/// and the record of the removal, as Git would have made it.
+pub(super) fn half_way(
+    invocation: &Invocation,
+    (store, guard, common): (
+        &mut Store,
+        &crate::checkout_guard::CheckoutGuard,
+        &mut AllocationCommonLock,
+    ),
+    a: &Allocation,
+    h: &journal::History,
+    confirmed: bool,
+    absent: impl FnOnce() -> Result<()>,
+) -> Result<Report> {
+    let found = find(invocation, a, Case::HalfWay)?;
+    let roots = preserved(&h.record);
+    if !confirmed {
+        return Ok(Report {
+            next_action: "Git stopped half way in an earlier removal of this checkout and left the files listed in leftover; removal deletes them; stop all agents and editors, then repeat with --confirm-stopped",
+            leftover: Some(found.leftover),
+            ..report(a.checkout, a.destination.clone(), roots, false)
+        });
     }
+    checked(common.revalidate(store))?;
+    checked(guard.revalidate(store))?;
+    let (leftover, made_writable) = found.delete()?;
+    absent()?;
+    checked(common.revalidate(store))?;
+    let branch = simple::reconcile(invocation, store, guard, a, h)?;
+    Ok(Report {
+        branch,
+        made_writable,
+        leftover: Some(leftover),
+        discarded: h.record.discarded.clone(),
+        ..report(a.checkout, a.destination.clone(), roots, true)
+    })
 }
 
 /// A retired checkout whose folder is on disk again: the preview, or with

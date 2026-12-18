@@ -670,47 +670,15 @@ pub(crate) fn command(
         if h.phase == "intent" && simple::present(a)? && !simple::registered(invocation, a)? {
             // Git stopped half way: it deleted the registration and left the
             // folder, which work deletes when it is the folder of the record.
-            let found = leftover::find(invocation, a, leftover::Case::HalfWay)?;
-            if !confirmed {
-                return Ok(leftover::half_way_preview(
-                    a,
-                    preserved(&h.record),
-                    found.leftover,
-                ));
-            }
-            checked(common.revalidate(&store))?;
-            checked(guard.revalidate(&store))?;
-            let (leftover, made_writable) = found.delete()?;
             let mut b = Budget::with_git(invocation);
-            absent(a, &h.record, &mut b).map_err(|e| format!("absence check: {e}"))?;
-            publish(
-                &mut store,
-                &guard,
+            return leftover::half_way(
+                invocation,
+                (&mut store, &guard, &mut common),
                 a,
-                h.operation,
-                &h.record,
-                "native_succeeded",
-                None,
-                &mut b,
-            )?;
-            checked(common.revalidate(&store))?;
-            let branch = simple::delete_branch(invocation, a, &h.record, true)?;
-            publish(
-                &mut store,
-                &guard,
-                a,
-                h.operation,
-                &h.record,
-                "removed",
-                None,
-                &mut b,
-            )?;
-            return Ok(Report {
-                branch,
-                made_writable,
-                leftover: Some(leftover),
-                ..report(checkout, a.destination.clone(), preserved(&h.record), true)
-            });
+                &h,
+                confirmed,
+                || absent(a, &h.record, &mut b).map_err(|e| format!("absence check: {e}")),
+            );
         }
         if h.phase == "intent" {
             return Err("previous removal outcome unknown; capacity held; manual investigation required (no replay)".into());
