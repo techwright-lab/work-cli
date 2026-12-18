@@ -824,6 +824,7 @@ pub(crate) fn command(
     super::tests::boundary("after_intent")?;
     checked(common.revalidate(&store))?;
     checked(guard.revalidate(&store))?;
+    let made_writable = writable::make_writable(&a.destination)?;
     remove(invocation, a, &excludes, record.discarded.is_some())?;
     #[cfg(test)]
     super::tests::boundary("after_native")?;
@@ -846,5 +847,8 @@ pub(crate) fn command(
     publish(
         &mut store, &guard, a, operation, &record, "removed", None, &mut b,
     )?;
-    Ok(removed(a, &record, branch, observed))
+    Ok(Report {
+        made_writable,
+        ..removed(a, &record, branch, observed)
+    })
 }

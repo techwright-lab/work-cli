@@ -330,6 +330,18 @@ folders, and the repository lists it); a folder that fails, for example one
 whose `.git` is gone, refuses with `not_checkout`, and its files and the charge
 stay.
 
+Git cannot delete the entries of a folder with no write bit, for example the
+read-only folders of a Go module cache: `git worktree remove` stops half way,
+after it deleted the registration, and leaves the folder with no `.git`. So
+after that check, before `git worktree remove`, each removal gives the write
+bit of the owner to each folder of the checkout that lacks it, the folder
+itself included. Work opens each folder relative to its parent and follows no
+symbolic link, does not enter a folder on another device or a folder named
+`.git`, and changes the mode of folders only, never of a file. The report gives
+the count in `made_writable` (absent when 0). A folder that Work cannot open or
+change refuses with its path before Git runs, and the charge stays; once the
+folder is corrected, the same command completes the removal.
+
 On Linux, the inspection also reads the repository's Git directory. It accepts
 the symbolic ref `refs/remotes/<remote>/HEAD` that `git clone` writes. It refuses
 other symbolic refs and hard-linked files. `git clone` of a local path hard-links
