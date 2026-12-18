@@ -1,0 +1,518 @@
+//! The folder on disk again: a folder at the destination of a checkout whose
+//! removal Git stopped half way, or whose removal is recorded. It has no `.git`
+//! of its own, so work runs no Git command in it.
+//!
+//! - **Half way.** The record has the intent, Git does not list the folder,
+//!   and the folder is there with no `.git`: `git worktree remove` deleted the
+//!   registration and stopped. When the device and inode of the folder are
+//!   those of the record's checkout identity, it is the folder that the start
+//!   made and Git began to delete.
+//! - **A retired checkout.** A writer made the folder again after the removal.
+//!   When its parent is the folder of the removal record (device and inode),
+//!   it is a folder on the device of that parent and no mount point, has no
+//!   `.git` entry, and Git does not list it, it is that folder and nothing
+//!   else.
+//!
+//! The preview lists what the folder holds in `leftover`; with
+//! `--confirm-stopped` work deletes it: it walks the folder from the open
+//! folder that it checked, gives each folder the write bit of the owner as
+//! `writable` does, deletes each entry, follows no link and enters no folder on
+//! another device. Each other folder refuses with `not_checkout` and stays.
+use super::*;
+use crate::{allocate::Allocation, git::GitInvocation as Invocation};
+use rustix::fs::{self as rfs, AtFlags, FileType, Mode};
+use std::{
+    ffi::{CStr, CString},
+    os::fd::OwnedFd,
+};
+
+const SHOWN_PATHS: usize = 10;
+
+/// What a folder on disk again holds: each entry below it (a folder ends in
+/// `/`), counted, and the first ten in the order of the walk.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub(crate) struct Leftover {
+    pub count: u64,
+    pub paths: Vec<String>,
+}
+
+/// Which folder the destination must be.
+#[derive(Clone, Copy)]
+pub(super) enum Case<'a> {
+    /// The removal that Git stopped half way: the folder of the checkout
+    /// identity of the record.
+    HalfWay,
+    /// A retired checkout: a new folder whose parent is that of the removal
+    /// record.
+    Retired(&'a Record),
+}
+
+/// The folder at the destination after its check: open, with its open parent.
+pub(super) struct Found {
+    parent: OwnedFd,
+    folder: OwnedFd,
+    name: CString,
+    path: PathBuf,
+    device: u64,
+    /// The charge of the checkout stays until the removal is recorded.
+    held: bool,
+    pub leftover: Leftover,
+}
+
+/// The device and inode of an open file.
+fn dev_ino(fd: &OwnedFd) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::File::from(fd.try_clone()?).metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Whether the open folder `fd` is the root of a mount. A bind mount of the
+/// same file system has the device of its parent; only the mount tells it.
+#[cfg(target_os = "linux")]
+fn mount_root(fd: &OwnedFd) -> rustix::io::Result<bool> {
+    use rfs::{StatxAttributes, StatxFlags};
+    let stat = rfs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)?;
+    Ok(stat
+        .stx_attributes_mask
+        .contains(StatxAttributes::MOUNT_ROOT)
+        && stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+/// On macOS each mount has a device of its own.
+#[cfg(not(target_os = "linux"))]
+fn mount_root(_fd: &OwnedFd) -> rustix::io::Result<bool> {
+    Ok(false)
+}
+
+fn suffix(held: bool) -> &'static str {
+    if held {
+        "; capacity held"
+    } else {
+        ""
+    }
+}
+
+/// The refusal for the folder `path` that fails a check.
+fn refused(path: &Path, held: bool, failed: &str) -> String {
+    format!(
+        "the folder {} is not the checkout of this store ({failed}); work deletes nothing in it{}",
+        path.display(),
+        suffix(held)
+    )
+}
+
+fn cannot(path: &Path, what: &str, e: impl std::fmt::Display, held: bool) -> String {
+    format!(
+        "work cannot {what} {} ({e}); fix the cause, then run the same command again{}",
+        path.display(),
+        suffix(held)
+    )
+}
+
+/// Opens and checks the folder at the destination of `a` for `case`.
+pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> Result<Found> {
+    let held = matches!(case, Case::HalfWay);
+    let refuse = |failed: &str| refused(&a.destination, held, failed);
+    let path = a.destination.clone();
+    let parent_path = path.parent().ok_or("missing parent")?;
+    let name = CString::new(
+        path.file_name()
+            .ok_or("missing basename")?
+            .as_encoded_bytes(),
+    )
+    .map_err(|_| "unsupported checkout path")?;
+    let parent =
+        rfs::openat(rfs::CWD, parent_path, writable::FOLDER, Mode::empty()).map_err(|e| {
+            cannot(
+                parent_path,
+                "open the folder",
+                std::io::Error::from(e),
+                held,
+            )
+        })?;
+    let parent_id = dev_ino(&parent).map_err(|e| cannot(parent_path, "read", e, held))?;
+    if let Case::Retired(record) = case {
+        if parent_id != record.parent {
+            return Err(refuse("its parent is not the folder of the removal record"));
+        }
+    }
+    let folder = match rfs::openat(&parent, name.as_c_str(), writable::FOLDER, Mode::empty()) {
+        Ok(folder) => folder,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(refuse("it is not a folder"));
+        }
+        Err(e) => {
+            return Err(cannot(
+                &path,
+                "open the folder",
+                std::io::Error::from(e),
+                held,
+            ))
+        }
+    };
+    let (device, inode) = dev_ino(&folder).map_err(|e| cannot(&path, "read", e, held))?;
+    match case {
+        Case::HalfWay => {
+            let recorded = &identity(a)?.directory;
+            if (device, inode) != (recorded.device, recorded.inode) {
+                return Err(refuse(
+                    "its device or inode is not that of the folder that the start made",
+                ));
+            }
+        }
+        Case::Retired(_) => {
+            if device != parent_id.0 {
+                return Err(refuse("it is on another device than its parent"));
+            }
+        }
+    }
+    if mount_root(&folder).map_err(|e| cannot(&path, "read", std::io::Error::from(e), held))? {
+        return Err(refuse("it is a mount point"));
+    }
+    match rfs::statat(&folder, c".git", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Err(refuse("it has a .git entry")),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(cannot(&path, "read", std::io::Error::from(e), held)),
+    }
+    let common = identity(a)?
+        .common_git_dir
+        .to_str()
+        .ok_or("unsupported common path")?;
+    if simple::registered_in(invocation, common, &path)? {
+        return Err(refuse("Git of the common Git folder lists it"));
+    }
+    let mut found = Found {
+        parent,
+        folder,
+        name,
+        path,
+        device,
+        held,
+        leftover: Leftover::default(),
+    };
+    found.leftover = found.list()?;
+    Ok(found)
+}
+
+/// An entry of an open folder.
+struct Entry {
+    name: CString,
+    folder: bool,
+}
+
+impl Found {
+    /// The entries of the open folder `folder` at `path`, sorted by name.
+    fn entries(&self, folder: &OwnedFd, path: &Path) -> Result<Vec<Entry>> {
+        let read = |e: rustix::io::Errno| cannot(path, "read", std::io::Error::from(e), self.held);
+        let mut found = Vec::new();
+        for entry in rfs::Dir::read_from(folder).map_err(read)? {
+            let entry = entry.map_err(read)?;
+            let name = entry.file_name();
+            if [c".", c".."].contains(&name) {
+                continue;
+            }
+            let kind = match entry.file_type() {
+                FileType::Unknown => FileType::from_raw_mode(
+                    rfs::statat(folder, name, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(read)?
+                        .st_mode,
+                ),
+                kind => kind,
+            };
+            found.push(Entry {
+                name: CStr::to_owned(name),
+                folder: kind == FileType::Directory,
+            });
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(found)
+    }
+
+    /// Opens the folder `name` of the open folder `parent`; a folder on
+    /// another device, or a mount point, refuses: work does not enter it.
+    fn enter(&self, parent: &OwnedFd, name: &CStr, path: &Path) -> Result<OwnedFd> {
+        let held = self.held;
+        let folder = rfs::openat(parent, name, writable::FOLDER, Mode::empty())
+            .map_err(|e| cannot(path, "open the folder", std::io::Error::from(e), held))?;
+        let (device, _) = dev_ino(&folder).map_err(|e| cannot(path, "read", e, held))?;
+        if device != self.device
+            || mount_root(&folder)
+                .map_err(|e| cannot(path, "read", std::io::Error::from(e), held))?
+        {
+            return Err(refused(
+                &self.path,
+                held,
+                &format!(
+                    "it holds {}, a folder on another device or a mount point",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(folder)
+    }
+
+    /// What the folder holds; it changes nothing.
+    fn list(&self) -> Result<Leftover> {
+        let mut leftover = Leftover::default();
+        self.list_in(&self.folder, &self.path, Path::new(""), &mut leftover)?;
+        Ok(leftover)
+    }
+
+    /// Lists the open folder `folder` at `path`, which is `relative` in the
+    /// folder on disk again.
+    fn list_in(
+        &self,
+        folder: &OwnedFd,
+        path: &Path,
+        relative: &Path,
+        leftover: &mut Leftover,
+    ) -> Result<()> {
+        for entry in self.entries(folder, path)? {
+            let name = std::ffi::OsStr::from_bytes(entry.name.to_bytes());
+            let child = relative.join(name);
+            leftover.count += 1;
+            if leftover.paths.len() < SHOWN_PATHS {
+                let mut shown = child.to_string_lossy().into_owned();
+                if entry.folder {
+                    shown.push('/');
+                }
+                leftover.paths.push(shown);
+            }
+            if entry.folder {
+                let inner = self.enter(folder, &entry.name, &path.join(name))?;
+                self.list_in(&inner, &path.join(name), &child, leftover)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the folder and each entry in it, then checks that the name in
+    /// the parent is gone. Returns what it deleted and how many folders got the
+    /// write bit of the owner.
+    pub(super) fn delete(self) -> Result<(Leftover, usize)> {
+        let mut made_writable = 0;
+        self.delete_in(&self.folder, &self.path, &mut made_writable)?;
+        let gone = |e: rustix::io::Errno| {
+            cannot(
+                &self.path,
+                "delete the folder",
+                std::io::Error::from(e),
+                self.held,
+            )
+        };
+        // The name in the parent must still be the folder that the walk
+        // emptied.
+        let current = rfs::openat(
+            &self.parent,
+            self.name.as_c_str(),
+            writable::FOLDER,
+            Mode::empty(),
+        )
+        .map_err(gone)?;
+        let read = |e| cannot(&self.path, "read", e, self.held);
+        if dev_ino(&current).map_err(read)? != dev_ino(&self.folder).map_err(read)? {
+            return Err(format!(
+                "the folder {} was replaced during its delete; work deletes nothing in the new one{}",
+                self.path.display(),
+                suffix(self.held)
+            ));
+        }
+        rfs::unlinkat(&self.parent, self.name.as_c_str(), AtFlags::REMOVEDIR).map_err(gone)?;
+        match rfs::statat(
+            &self.parent,
+            self.name.as_c_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(rustix::io::Errno::NOENT) => {}
+            Ok(_) => {
+                return Err(format!(
+                    "the folder {} is on disk again after its delete{}",
+                    self.path.display(),
+                    suffix(self.held)
+                ))
+            }
+            Err(e) => return Err(gone(e)),
+        }
+        Ok((self.leftover, made_writable))
+    }
+
+    fn delete_in(&self, folder: &OwnedFd, path: &Path, made_writable: &mut usize) -> Result<()> {
+        let held = self.held;
+        *made_writable += writable::give_write_bit(folder).map_err(|e| {
+            cannot(
+                path,
+                "give the write bit to the folder",
+                std::io::Error::from(e),
+                held,
+            )
+        })? as usize;
+        for entry in self.entries(folder, path)? {
+            let child = path.join(std::ffi::OsStr::from_bytes(entry.name.to_bytes()));
+            let flags = if entry.folder {
+                let inner = self.enter(folder, &entry.name, &child)?;
+                self.delete_in(&inner, &child, made_writable)?;
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            rfs::unlinkat(folder, entry.name.as_c_str(), flags)
+                .map_err(|e| cannot(&child, "delete", std::io::Error::from(e), held))?;
+        }
+        Ok(())
+    }
+}
+
+/// The preview of a removal that Git stopped half way.
+pub(super) fn half_way_preview(a: &Allocation, roots: &[String], leftover: Leftover) -> Report {
+    Report {
+        next_action: "Git stopped half way in an earlier removal of this checkout and left the files listed in leftover; removal deletes them; stop all agents and editors, then repeat with --confirm-stopped",
+        leftover: Some(leftover),
+        ..report(a.checkout, a.destination.clone(), roots, false)
+    }
+}
+
+/// A retired checkout whose folder is on disk again: the preview, or with
+/// `confirmed` the delete of the folder. The charge, the history and the
+/// events of the checkout do not change.
+pub(super) fn retired(
+    invocation: &Invocation,
+    a: &Allocation,
+    record: &Record,
+    confirmed: bool,
+) -> Result<Report> {
+    let found = find(invocation, a, Case::Retired(record))?;
+    let roots = preserved(record);
+    if !confirmed {
+        return Ok(Report {
+            charge_retained: false,
+            next_action: "the folder of this removed checkout is on disk again with the files listed in leftover; removal deletes them; stop all agents and editors, then repeat with --confirm-stopped",
+            leftover: Some(found.leftover),
+            ..report(a.checkout, a.destination.clone(), roots, false)
+        });
+    }
+    let (leftover, made_writable) = found.delete()?;
+    let branch = simple::delete_branch(invocation, a, record, false)?;
+    Ok(Report {
+        branch,
+        made_writable,
+        leftover: Some(leftover),
+        ..report(a.checkout, a.destination.clone(), roots, true)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The folder `path`, open as `find` leaves it, with the device `device`.
+    fn opened(path: &Path, device: Option<u64>) -> Found {
+        let parent = rfs::openat(
+            rfs::CWD,
+            path.parent().unwrap(),
+            writable::FOLDER,
+            Mode::empty(),
+        )
+        .unwrap();
+        let name = CString::new(path.file_name().unwrap().as_encoded_bytes()).unwrap();
+        let folder =
+            rfs::openat(&parent, name.as_c_str(), writable::FOLDER, Mode::empty()).unwrap();
+        let own = dev_ino(&folder).unwrap().0;
+        Found {
+            parent,
+            folder,
+            name,
+            path: path.to_path_buf(),
+            device: device.unwrap_or(own),
+            held: true,
+            leftover: Leftover::default(),
+        }
+    }
+
+    /// The walk deletes each entry, nested `.git` folders and read-only
+    /// folders too, and a link, never what the link names.
+    #[test]
+    fn each_entry_goes_and_no_link_is_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("checkout");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(folder.join("vendor/x/.git")).unwrap();
+        std::fs::create_dir_all(folder.join("tmp/m")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "keep").unwrap();
+        std::fs::write(folder.join("tmp/m/f"), "f").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("tmp/link")).unwrap();
+        for read_only in ["tmp/m", "vendor/x/.git"] {
+            std::fs::set_permissions(
+                folder.join(read_only),
+                std::fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+        }
+        let found = opened(&folder, None);
+        let leftover = found.list().unwrap();
+        assert_eq!(leftover.count, 7);
+        assert_eq!(
+            leftover.paths,
+            [
+                "tmp/",
+                "tmp/link",
+                "tmp/m/",
+                "tmp/m/f",
+                "vendor/",
+                "vendor/x/",
+                "vendor/x/.git/"
+            ]
+        );
+        let (_, made_writable) = Found { leftover, ..found }.delete().unwrap();
+        assert_eq!(made_writable, 2);
+        assert!(!folder.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// The first ten paths are listed, and the count has each entry.
+    #[test]
+    fn the_first_ten_paths_are_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("checkout");
+        std::fs::create_dir(&folder).unwrap();
+        for n in 0..12 {
+            std::fs::write(folder.join(format!("f{n:02}")), "x").unwrap();
+        }
+        let leftover = opened(&folder, None).list().unwrap();
+        assert_eq!(leftover.count, 12);
+        assert_eq!(leftover.paths.len(), 10);
+        assert_eq!(leftover.paths[9], "f09");
+    }
+
+    /// A folder on a device other than that of the folder is not entered:
+    /// the listing refuses, and the delete deletes nothing below it. A
+    /// temporary folder has one device, so the walk here runs with another.
+    #[test]
+    fn a_folder_on_another_device_is_not_entered() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("checkout");
+        std::fs::create_dir_all(folder.join("mnt")).unwrap();
+        std::fs::write(folder.join("mnt/keep"), "keep").unwrap();
+        let other = |path: &Path| {
+            let found = opened(path, None);
+            let device = found.device.wrapping_add(1);
+            Found { device, ..found }
+        };
+        for refused in [
+            other(&folder).list().unwrap_err(),
+            other(&folder).delete().unwrap_err(),
+        ] {
+            assert!(
+                refused.contains(&format!(
+                    "(it holds {}, a folder on another device or a mount point)",
+                    folder.join("mnt").display()
+                )),
+                "{refused}"
+            );
+        }
+        assert!(folder.join("mnt/keep").is_file());
+    }
+}

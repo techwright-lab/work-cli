@@ -258,6 +258,7 @@ fn report(a: &Allocation, shown: Shown, used: Used) -> Report {
         discarded: None,
         branch: None,
         made_writable: 0,
+        leftover: None,
     }
 }
 

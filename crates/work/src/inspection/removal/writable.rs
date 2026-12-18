@@ -8,7 +8,8 @@
 //!
 //! The walk opens each folder relative to its parent with no link followed,
 //! does not enter a folder on another device or a folder named `.git`, and
-//! changes the mode of folders only, never of a file.
+//! changes the mode of folders only, never of a file. The delete of a folder on
+//! disk again (`leftover`) gives the bit with the same step.
 use super::Result;
 use rustix::fs::{self as rfs, Dev, FileType, Mode, OFlags};
 use std::{
@@ -18,7 +19,8 @@ use std::{
     rc::Rc,
 };
 
-const FOLDER: OFlags = OFlags::RDONLY
+/// How the walk opens a folder: no link followed.
+pub(super) const FOLDER: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -76,12 +78,17 @@ fn walk(top: OwnedFd, path: &Path, device: Dev) -> Result<usize> {
 /// Gives the open folder `folder` at `path` the write bit of the owner when it
 /// lacks it; true when it did.
 fn writable(folder: &OwnedFd, path: &Path) -> Result<bool> {
-    let stat = rfs::fstat(folder).map_err(|e| cannot(path, "read", e))?;
-    let mode = Mode::from_raw_mode(stat.st_mode);
+    give_write_bit(folder).map_err(|e| cannot(path, "give the write bit to", e))
+}
+
+/// Gives the open folder `folder` the write bit of the owner when it lacks
+/// it; true when it did.
+pub(super) fn give_write_bit(folder: &OwnedFd) -> rustix::io::Result<bool> {
+    let mode = Mode::from_raw_mode(rfs::fstat(folder)?.st_mode);
     if mode.contains(Mode::WUSR) {
         return Ok(false);
     }
-    rfs::fchmod(folder, mode | Mode::WUSR).map_err(|e| cannot(path, "give the write bit to", e))?;
+    rfs::fchmod(folder, mode | Mode::WUSR)?;
     Ok(true)
 }
 
