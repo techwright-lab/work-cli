@@ -29,6 +29,10 @@ pub(crate) struct Record {
     /// keep was on a remote-tracking ref.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_preserve: bool,
+    /// The caller said that the ignored files of the checkout are not work
+    /// (`--delete-ignored`): Git deletes them with the checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_ignored: bool,
 }
 /// What `--discard` deleted, by kind. Paths are listed up to a limit; the count
 /// is complete. A wholly untracked or ignored directory is one entry.
@@ -187,5 +191,19 @@ mod tests {
         conn.execute("INSERT INTO outbox VALUES(1,?1)", [body])
             .unwrap();
         assert!(matches!(history(&conn, checkout), Err(StoreError::Invalid)));
+    }
+    #[test]
+    fn a_record_of_before_reads_without_delete_ignored() {
+        let before = r#"{"version":1,"allocation":"{}","finish_operation":"f","common":[1,2],"parent":[3,4],"private_parent":[5,6],"roots":["0123456789abcdef0123456789abcdef01234567"]}"#;
+        let record: Record = serde_json::from_str(before).unwrap();
+        assert!(!record.delete_ignored);
+        assert_eq!(serde_json::to_string(&record).unwrap(), before);
+        let with = Record {
+            delete_ignored: true,
+            ..record
+        };
+        assert!(serde_json::to_string(&with)
+            .unwrap()
+            .ends_with(r#","delete_ignored":true}"#));
     }
 }

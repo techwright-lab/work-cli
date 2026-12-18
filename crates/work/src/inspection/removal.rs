@@ -70,6 +70,10 @@ pub(crate) struct Options {
     pub discard: bool,
     pub delete_branch: bool,
     pub no_preserve: bool,
+    /// The caller says that the ignored files are not work. On Linux it takes
+    /// the path of Git's own check; on macOS, and with `discard`, it changes
+    /// nothing.
+    pub delete_ignored: bool,
 }
 /// The commits that the record's preserved refs name: none with `--no-preserve`.
 fn preserved(record: &Record) -> &[String] {
@@ -244,6 +248,69 @@ fn empty_file(path: &Path) -> Result<bool> {
         .map_err(|e| format!("{}: {e}; capacity held", path.display()))?;
     Ok(metadata.is_file() && metadata.len() == 0)
 }
+/// The first file of the private Git folder `dir` that removal does not accept.
+fn private_artifact(dir: &Path) -> Result<Option<std::ffi::OsString>> {
+    let folder =
+        std::fs::read_dir(dir).map_err(|e| format!("private Git folder: {e}; capacity held"))?;
+    for entry in folder {
+        let name = entry
+            .map_err(|e| format!("private Git folder: {e}; capacity held"))?
+            .file_name();
+        if !accepted_private(name.as_bytes(), || empty_file(&dir.join(&name)))? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+/// The commits that ORIG_HEAD and the reflog of HEAD in the private Git
+/// folder `private` name, and that no ref and none of `roots` holds: Git
+/// deletes their last names with the folder. Up to ten, then `...`.
+fn lost(
+    invocation: &crate::git::GitInvocation,
+    private: &Path,
+    common: &str,
+    roots: &[String],
+) -> Result<Vec<String>> {
+    let read = |name: &str| match std::fs::read_to_string(private.join(name)) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("private Git folder: {e}; capacity held")),
+    };
+    let mut named = BTreeSet::new();
+    for oid in read("ORIG_HEAD")?.split_whitespace().take(1).chain(
+        read("logs/HEAD")?
+            .lines()
+            .flat_map(|line| line.split(' ').take(2)),
+    ) {
+        if !oid.bytes().all(|c| c == b'0') {
+            named.insert(simple::object_id(oid)?);
+        }
+    }
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        "--git-dir",
+        common,
+        "rev-list",
+        "--ignore-missing",
+        "--max-count=11",
+    ];
+    args.extend(named.iter().map(String::as_str));
+    args.extend(["--not", "--all"]);
+    args.extend(roots.iter().map(String::as_str));
+    let output = simple::success(invocation, None, "git rev-list", &args)?;
+    let mut commits: Vec<String> = String::from_utf8(output)
+        .map_err(|_| "invalid Git object id")?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if commits.len() > 10 {
+        commits.truncate(10);
+        commits.push("...".into());
+    }
+    Ok(commits)
+}
 /// The refusal for the file `name` of the private Git folder `private`.
 fn unsupported_private(private: &Path, name: &[u8]) -> String {
     format!(
@@ -335,6 +402,7 @@ fn record(
         discarded: None,
         delete_branch: None,
         no_preserve: false,
+        delete_ignored: false,
     })
 }
 #[cfg(not(target_os = "macos"))]
@@ -546,6 +614,7 @@ pub(crate) fn command(
         discard,
         delete_branch,
         no_preserve,
+        delete_ignored,
     } = options;
     if discard {
         return simple::command(invocation, config, checkout, options);
@@ -574,8 +643,9 @@ pub(crate) fn command(
         &identity(a)?.common_git_dir,
     ))?;
     if let Some(h) = history(&store, checkout)? {
-        if h.record.discarded.is_some() {
-            // A discard removal continues, or is reported, on its own path.
+        if h.record.discarded.is_some() || h.record.delete_ignored {
+            // A discard removal, or one whose caller said that ignored files
+            // are not work, continues, or is reported, on its own path.
             drop((common, guard, store));
             return simple::command(invocation, config, checkout, options);
         }
@@ -610,6 +680,12 @@ pub(crate) fn command(
             branch,
             ..report(checkout, a.destination.clone(), preserved(&h.record), true)
         });
+    }
+    if delete_ignored {
+        // Git's own check: it refuses modified and untracked files, and
+        // deletes the ignored ones, hard-linked ones too.
+        drop((common, guard, store));
+        return simple::command(invocation, config, checkout, options);
     }
     if simple::present(a)? {
         own_checkout(invocation, a)?;
@@ -1479,6 +1555,279 @@ mod tests {
             bounded.to_string().contains("not a git repository"),
             "{bounded}"
         );
+    }
+    /// Whether the repository of `f` lists a worktree at `path`.
+    #[cfg(not(target_os = "macos"))]
+    fn listed(f: &ManagedFixture, path: &Path) -> bool {
+        let listed = Command::new("git")
+            .current_dir(&f.repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        String::from_utf8_lossy(&listed.stdout).contains(path.to_str().unwrap())
+    }
+    /// A finished checkout that ignores build/ and __pycache__/.
+    #[cfg(not(target_os = "macos"))]
+    fn ignoring_build_output() -> ManagedFixture {
+        let f = ManagedFixture::new("sha1", "2");
+        let path = &f.allocation.destination;
+        std::fs::write(path.join(".gitignore"), "cache/\nbuild/\n__pycache__/\n").unwrap();
+        f.git(&["commit", "-q", "-am", "ignore build output"].map(std::ffi::OsStr::new));
+        json(invoke(&f, &["finish", "inspection"], None));
+        f
+    }
+    /// The caller says that ignored files are not work: hard-linked build
+    /// output and other ignored files go with the checkout. Without the
+    /// option each refusal of today stays.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn delete_ignored_removes_hard_linked_and_ignored_build_output() {
+        let f = ignoring_build_output();
+        let path = f.allocation.destination.clone();
+        let build = path.join("build");
+        std::fs::create_dir(&build).unwrap();
+        std::fs::write(build.join("a"), b"a").unwrap();
+        std::fs::hard_link(build.join("a"), build.join("b")).unwrap();
+        std::fs::create_dir(path.join("__pycache__")).unwrap();
+        std::fs::write(path.join("__pycache__/m.pyc"), b"pyc").unwrap();
+
+        let hardlink = refusal(invoke(&f, &["remove", "inspection"], None));
+        assert_eq!(
+            hardlink["reason_code"], "inspection_incomplete",
+            "{hardlink}"
+        );
+        assert!(
+            hardlink["reason"].as_str().unwrap().contains("[Hardlink]"),
+            "{hardlink}"
+        );
+        std::fs::remove_file(build.join("b")).unwrap();
+        let dirty = refusal(invoke(
+            &f,
+            &["remove", "inspection", "--confirm-stopped"],
+            None,
+        ));
+        assert_eq!(dirty["reason_code"], "dirty", "{dirty}");
+        assert!(
+            dirty["reason"]
+                .as_str()
+                .unwrap()
+                .contains("dirty, untracked or ignored content"),
+            "{dirty}"
+        );
+        std::fs::hard_link(build.join("a"), build.join("b")).unwrap();
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+
+        let preview = json(invoke(
+            &f,
+            &["remove", "inspection", "--delete-ignored"],
+            None,
+        ));
+        assert_eq!(preview["outcome"], "preview");
+        assert_eq!(preview["charge_retained"], true);
+        assert_eq!(
+            preview["ignored_files"],
+            serde_json::json!(["__pycache__/", "build/"])
+        );
+        assert!(preview["next_action"]
+            .as_str()
+            .unwrap()
+            .ends_with("repeat with --confirm-stopped --delete-ignored"));
+        assert!(build.join("b").is_file());
+        let removed = json(invoke(
+            &f,
+            &[
+                "remove",
+                "inspection",
+                "--confirm-stopped",
+                "--delete-ignored",
+            ],
+            None,
+        ));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["charge_retained"], false);
+        assert_eq!(
+            removed["ignored_files"],
+            serde_json::json!(["__pycache__/", "build/"])
+        );
+        assert!(!path.exists());
+        assert!(!listed(&f, &path));
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    /// With the option, Git's own check still refuses a modified and an
+    /// untracked file, and names it; with `--discard` the option adds nothing.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn delete_ignored_refuses_modified_and_untracked_files() {
+        for (work, file) in [("modified", "tracked"), ("untracked", "notes")] {
+            let f = ignoring_build_output();
+            let path = f.allocation.destination.join(file);
+            std::fs::write(&path, "work\n").unwrap();
+            for args in [
+                &["remove", "inspection", "--delete-ignored"][..],
+                &[
+                    "remove",
+                    "inspection",
+                    "--confirm-stopped",
+                    "--delete-ignored",
+                ],
+            ] {
+                let dirty = refusal(invoke(&f, args, None));
+                assert_eq!(dirty["reason_code"], "dirty", "{work}: {dirty}");
+                assert!(
+                    dirty["reason"].as_str().unwrap().contains(&format!(
+                        "checkout has modified or untracked files: {file};"
+                    )),
+                    "{work}: {dirty}"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "work\n");
+            assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+            let discard = json(invoke(
+                &f,
+                &["remove", "inspection", "--discard", "--delete-ignored"],
+                None,
+            ));
+            assert_eq!(discard["outcome"], "preview");
+            let kind = if work == "modified" {
+                "tracked"
+            } else {
+                "untracked"
+            };
+            assert_eq!(discard["discarded"][kind]["paths"][0], file, "{discard}");
+            assert!(discard.get("unpreserved_commits").is_none(), "{discard}");
+        }
+    }
+    /// The path of the option checks the private Git folder: a MERGE_RR that
+    /// names a conflict refuses with `private_git`, an empty one is accepted.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn delete_ignored_checks_the_private_git_folder() {
+        let f = ignoring_build_output();
+        let private = f
+            .allocation
+            .identity
+            .as_ref()
+            .unwrap()
+            .private_git_dir
+            .clone();
+        std::fs::write(private.join("MERGE_RR"), b"conflict\0tracked\0").unwrap();
+        for args in [
+            &["remove", "inspection", "--delete-ignored"][..],
+            &[
+                "remove",
+                "inspection",
+                "--confirm-stopped",
+                "--delete-ignored",
+            ],
+        ] {
+            let held = refusal(invoke(&f, args, None));
+            assert_eq!(held["reason_code"], "private_git", "{held}");
+            assert!(
+                held["reason"].as_str().unwrap().contains(&format!(
+                    "unsupported private Git artifact {}:",
+                    private.join("MERGE_RR").display()
+                )),
+                "{held}"
+            );
+        }
+        assert!(f.allocation.destination.exists());
+        std::fs::write(private.join("MERGE_RR"), b"").unwrap();
+        let removed = json(invoke(
+            &f,
+            &[
+                "remove",
+                "inspection",
+                "--confirm-stopped",
+                "--delete-ignored",
+            ],
+            None,
+        ));
+        assert_eq!(removed["outcome"], "removed");
+        assert!(!f.allocation.destination.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    /// A commit that only the private reflog names is lost with the private
+    /// Git folder: the preview and the report name it.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn delete_ignored_lists_the_commits_that_only_the_private_reflog_names() {
+        let f = ManagedFixture::new("sha1", "2");
+        let git = |args: &[&str]| f.git(&args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>());
+        let head = || {
+            let output = Command::new("git")
+                .current_dir(&f.allocation.destination)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let first = head();
+        git(&["commit", "-q", "--amend", "--allow-empty", "-m", "amended"]);
+        let amended = head();
+        assert_ne!(first, amended);
+        json(invoke(&f, &["finish", "inspection"], None));
+        let preview = json(invoke(
+            &f,
+            &["remove", "inspection", "--delete-ignored"],
+            None,
+        ));
+        assert_eq!(preview["unpreserved_commits"], serde_json::json!([first]));
+        assert!(preview["preserved_refs"][0]
+            .as_str()
+            .unwrap()
+            .ends_with(&amended));
+        let removed = json(invoke(
+            &f,
+            &[
+                "remove",
+                "inspection",
+                "--confirm-stopped",
+                "--delete-ignored",
+            ],
+            None,
+        ));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["unpreserved_commits"], serde_json::json!([first]));
+    }
+    /// An interrupted removal with the option continues only with it.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn interrupted_delete_ignored_completes_only_with_the_same_options() {
+        let f = ManagedFixture::new("sha1", "2");
+        let cache = f.allocation.destination.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("build"), "build\n").unwrap();
+        json(invoke(&f, &["finish", "inspection"], None));
+        let option = [
+            "remove",
+            "inspection",
+            "--confirm-stopped",
+            "--delete-ignored",
+        ];
+        let interrupted = invoke(&f, &option, Some("after_intent"));
+        assert!(!interrupted.status.success(), "{interrupted:?}");
+        assert!(cache.join("build").is_file());
+        let plain = refusal(invoke(
+            &f,
+            &["remove", "inspection", "--confirm-stopped"],
+            None,
+        ));
+        assert!(
+            plain["reason"]
+                .as_str()
+                .unwrap()
+                .contains("the interrupted removal was recorded with --delete-ignored"),
+            "{plain}"
+        );
+        assert!(cache.join("build").is_file());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+        let removed = json(invoke(&f, &option, None));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["ignored_files"], serde_json::json!(["cache/"]));
+        assert!(!f.allocation.destination.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
     }
     #[test]
     fn sha256_local_history_is_preserved() {
