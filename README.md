@@ -310,8 +310,10 @@ commit that you need on a branch before you confirm. Then
 until its branch is checked out again.
 
 Removal supports finished, ordinary interactive checkouts. It refuses dirty,
-untracked, or ignored files; unfinished tasks; unknown private Git files; and
-historical supervised, adopted, capture, or retirement state. Git writes
+untracked, or ignored files (ignored files go when the caller gives
+`--delete-ignored`, see "Callers with no person present"); unfinished tasks;
+unknown private Git files; and historical supervised, adopted, capture, or
+retirement state. Git writes
 `FETCH_HEAD` on a fetch and, with rerere on, `MERGE_RR` on each commit and
 merge: removal accepts `FETCH_HEAD`, and `MERGE_RR` when it is empty. The
 refusal names any other file of the private Git folder; inspect it, keep what
@@ -414,6 +416,20 @@ behavior above.
   removal event, then runs `git worktree remove --force`, on Linux and on macOS.
   Commits stay: the branch and the preserved refs keep them. A locked worktree
   still refuses. Repeat an interrupted removal with the same options.
+- `remove --delete-ignored` is the caller's statement that the ignored files of
+  the checkout are not work, for example a build folder of hard-linked files.
+  On Linux, removal then takes Git's own check, as on macOS: Git refuses
+  modified and untracked files (`dirty`, with their paths) and deletes the
+  ignored files with the checkout, hard-linked ones too. The private Git folder
+  holds only the files that removal accepts, or the removal refuses with
+  `private_git`. The preview lists the ignored files in `ignored_files`, and in
+  `unpreserved_commits` the commits (up to ten, then `...`) that only the
+  private reflog or `ORIG_HEAD` name: the preserved refs keep HEAD and each
+  per-worktree ref, and these are lost with the private Git folder. The report
+  of the removal lists both again. The removal record keeps the statement;
+  repeat an interrupted removal with the same options. On macOS ignored files
+  go without the option, so it changes nothing there, and with `--discard` it
+  adds nothing.
 - `remove --delete-branch` deletes the checkout's local branch after Git removed
   the checkout, on Linux and on macOS. Work deletes it only when removal
   preserved its tip, or a preserved commit or a remote-tracking ref holds the
