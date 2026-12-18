@@ -55,6 +55,13 @@ pub(crate) struct Report {
     /// With `--delete-branch`: what became of the branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<BranchResult>,
+    /// The folders of the checkout that got the write bit of the owner before
+    /// Git removed it (see `writable`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub made_writable: usize,
+}
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct BranchResult {
@@ -105,6 +112,7 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
         unpreserved_commits: Vec::new(),
         discarded: None,
         branch: None,
+        made_writable: 0,
     }
 }
 fn completion(store: &Store, checkout: Uuid) -> Result<crate::allocate::Allocation> {
@@ -600,6 +608,7 @@ fn publish(
 // the caller discards local content, both platforms use Git's own removal.
 mod held_start;
 mod simple;
+mod writable;
 #[cfg(target_os = "macos")]
 pub(crate) use simple::command;
 #[cfg(not(target_os = "macos"))]
@@ -775,6 +784,7 @@ pub(crate) fn command(
     checked(common.revalidate(&store))?;
     checked(guard.revalidate(&store))?;
     checked(physical.recheck(b)).map_err(|e| format!("retained physical recheck: {e}"))?;
+    let made_writable = writable::make_writable(&a.destination)?;
     let identity = identity(a)?;
     checked(git_success(
         None,
@@ -815,6 +825,7 @@ pub(crate) fn command(
     )?;
     Ok(Report {
         branch,
+        made_writable,
         ..report(checkout, a.destination.clone(), preserved(&record), true)
     })
 }
@@ -1190,9 +1201,8 @@ mod tests {
             "preview"
         );
     }
-    /// A start whose observation of its new checkout failed: the checkout is
-    /// held in its folder, at the base commit, and was never ready.
-    fn held_start(f: &ManagedFixture, task: &str) -> std::path::PathBuf {
+    /// The configuration and request of a start of `task` in the store of `f`.
+    fn start_of(f: &ManagedFixture, task: &str) -> (crate::config::Config, crate::allocate::Start) {
         let config = crate::config::Config {
             store_dir: Some(f.temp.path().join("authority")),
             trusted_registry: Some(f.temp.path().join("registry")),
@@ -1221,6 +1231,23 @@ mod tests {
             destination: None,
             refs: vec![],
         };
+        (config, request)
+    }
+    /// The row of `task` in `work status`.
+    fn status_of(f: &ManagedFixture, task: &str) -> serde_json::Value {
+        let status = json(invoke(f, &["status", "--json"], None));
+        status["checkouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task"] == task)
+            .unwrap()
+            .clone()
+    }
+    /// A start whose observation of its new checkout failed: the checkout is
+    /// held in its folder, at the base commit, and was never ready.
+    fn held_start(f: &ManagedFixture, task: &str) -> std::path::PathBuf {
+        let (config, request) = start_of(f, task);
         // The source repository moves after the checkout is made, so the
         // observation of the new checkout fails and the start holds it.
         let held = crate::allocate::start_observed(&config, request, |at| {
@@ -1232,16 +1259,25 @@ mod tests {
             }
         });
         assert!(held.is_err(), "{held:?}");
-        let status = json(invoke(f, &["status", "--json"], None));
-        let row = status["checkouts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["task"] == task)
-            .unwrap()
-            .clone();
+        let row = status_of(f, task);
         assert_eq!(row["state"], "held");
         std::path::PathBuf::from(row["path"].as_str().unwrap())
+    }
+    /// A checkout of `task` that was ready, and that a later start held: its
+    /// folder was away during that start.
+    fn held_ready(f: &ManagedFixture, task: &str) -> std::path::PathBuf {
+        let (config, request) = start_of(f, task);
+        let path = crate::allocate::start(&config, request)
+            .unwrap()
+            .destination;
+        let away = f.temp.path().join("away");
+        std::fs::rename(&path, &away).unwrap();
+        let (config, request) = start_of(f, task);
+        let held = crate::allocate::start(&config, request);
+        assert!(held.is_err(), "{held:?}");
+        std::fs::rename(&away, &path).unwrap();
+        assert_eq!(status_of(f, task)["state"], "held");
+        path
     }
     #[test]
     fn a_held_start_whose_checkout_holds_no_work_is_removed_and_released() {
@@ -1557,7 +1593,6 @@ mod tests {
         );
     }
     /// Whether the repository of `f` lists a worktree at `path`.
-    #[cfg(not(target_os = "macos"))]
     fn git_lists(f: &ManagedFixture, path: &Path) -> bool {
         let listed = Command::new("git")
             .current_dir(&f.repo)
@@ -1827,6 +1862,159 @@ mod tests {
         assert_eq!(removed["outcome"], "removed");
         assert_eq!(removed["ignored_files"], serde_json::json!(["cache/"]));
         assert!(!f.allocation.destination.exists());
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+    /// An ignored `cache/` of `checkout` like a Go module cache: 5 folders with
+    /// mode 0555 and files with mode 0444, and a link to `outside`, a folder
+    /// with mode 0555 out of the checkout.
+    fn read_only_cache(checkout: &Path, outside: &Path) {
+        let folders = [
+            "cache",
+            "cache/gomod",
+            "cache/gomod/m",
+            "cache/gomod/m/sub",
+            "cache/gomod/n",
+        ];
+        for folder in folders {
+            std::fs::create_dir(checkout.join(folder)).unwrap();
+        }
+        for file in ["cache/gomod/m/sub/f.go", "cache/gomod/n/g.go"] {
+            std::fs::write(checkout.join(file), "package m\n").unwrap();
+            chmod(&checkout.join(file), 0o444);
+        }
+        std::fs::create_dir(outside).unwrap();
+        chmod(outside, 0o555);
+        std::os::unix::fs::symlink(outside, checkout.join("cache/outside")).unwrap();
+        for folder in folders.iter().rev() {
+            chmod(&checkout.join(folder), 0o555);
+        }
+    }
+    /// Each path of removal gives the read-only folders of the checkout the
+    /// write bit before Git removes it, so Git removes it whole; the report
+    /// counts them, and a folder out of the checkout keeps its mode.
+    #[test]
+    fn a_read_only_folder_gets_the_write_bit_on_each_path() {
+        let paths: &[&[&str]] = &[
+            &["--discard"],
+            #[cfg(not(target_os = "macos"))]
+            &["--delete-ignored"],
+            #[cfg(target_os = "macos")]
+            &[],
+        ];
+        for options in paths {
+            #[cfg(target_os = "macos")]
+            let f = ManagedFixture::recovery("sha1", "2");
+            #[cfg(not(target_os = "macos"))]
+            let f = ManagedFixture::new("sha1", "2");
+            json(invoke(&f, &["finish", "inspection"], None));
+            let path = f.allocation.destination.clone();
+            let outside = f.temp.path().join("outside");
+            read_only_cache(&path, &outside);
+            let mut preview = vec!["remove", "inspection"];
+            preview.extend(*options);
+            let shown = json(invoke(&f, &preview, None));
+            assert_eq!(shown["outcome"], "preview", "{options:?}");
+            assert!(shown.get("made_writable").is_none(), "{options:?}: {shown}");
+            assert_eq!(mode_of(&path.join("cache/gomod")), 0o555, "{options:?}");
+            let mut confirmed = preview.clone();
+            confirmed.push("--confirm-stopped");
+            let removed = json(invoke(&f, &confirmed, None));
+            assert_eq!(removed["outcome"], "removed", "{options:?}");
+            assert_eq!(removed["made_writable"], 5, "{options:?}: {removed}");
+            assert!(!path.exists(), "{options:?}");
+            assert!(!git_lists(&f, &path), "{options:?}");
+            assert_eq!(mode_of(&outside), 0o555, "{options:?}");
+            assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+        }
+    }
+    /// The Linux inspection path: a tracked folder with no write bit.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_linux_path_gives_a_read_only_tracked_folder_the_write_bit() {
+        let f = ManagedFixture::new("sha1", "2");
+        let path = f.allocation.destination.clone();
+        std::fs::create_dir(path.join("docs")).unwrap();
+        std::fs::write(path.join("docs/a"), "a\n").unwrap();
+        f.git(&["add", "docs"].map(std::ffi::OsStr::new));
+        f.git(&["commit", "-q", "-m", "docs"].map(std::ffi::OsStr::new));
+        json(invoke(&f, &["finish", "inspection"], None));
+        chmod(&path.join("docs"), 0o555);
+        assert!(json(invoke(&f, &["remove", "inspection"], None))
+            .get("made_writable")
+            .is_none());
+        let removed = json(invoke(
+            &f,
+            &["remove", "inspection", "--confirm-stopped"],
+            None,
+        ));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["made_writable"], 1, "{removed}");
+        assert!(!path.exists());
+        assert!(!git_lists(&f, &path));
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    /// The release of a held checkout that was ready once.
+    #[test]
+    fn the_release_of_a_held_checkout_gives_a_read_only_folder_the_write_bit() {
+        #[cfg(target_os = "macos")]
+        let f = ManagedFixture::recovery("sha1", "2");
+        #[cfg(not(target_os = "macos"))]
+        let f = ManagedFixture::new("sha1", "2");
+        let path = held_ready(&f, "ready");
+        let outside = f.temp.path().join("outside");
+        read_only_cache(&path, &outside);
+        let preview = json(invoke(&f, &["remove", "ready"], None));
+        assert_eq!(preview["outcome"], "preview");
+        assert_eq!(preview["ignored_files"], serde_json::json!(["cache/"]));
+        let released = json(invoke(&f, &["remove", "ready", "--confirm-stopped"], None));
+        assert_eq!(released["outcome"], "released");
+        assert_eq!(released["made_writable"], 5, "{released}");
+        assert!(!path.exists());
+        assert_eq!(mode_of(&outside), 0o555);
+        assert_eq!(status_of(&f, "ready")["state"], "retired");
+    }
+    /// A folder that work cannot open refuses with its path before Git runs,
+    /// and the checkout and its charge stay; the same command then completes.
+    #[test]
+    fn a_folder_that_work_cannot_open_refuses_with_its_path() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let f = ManagedFixture::recovery("sha1", "2");
+        #[cfg(not(target_os = "macos"))]
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        let path = f.allocation.destination.clone();
+        std::fs::create_dir_all(path.join("cache/closed")).unwrap();
+        chmod(&path.join("cache/closed"), 0o000);
+        let confirmed = ["remove", "inspection", "--confirm-stopped", "--discard"];
+        let refused = refusal(invoke(&f, &confirmed, None));
+        let reason = refused["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!(
+                "work cannot open the folder {} (",
+                path.join("cache/closed").display()
+            )),
+            "{refused}"
+        );
+        assert_eq!(refused["reason_code"], "held", "{refused}");
+        assert!(path.join(".git").is_file());
+        assert!(git_lists(&f, &path));
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+        chmod(&path.join("cache/closed"), 0o500);
+        let removed = json(invoke(&f, &confirmed, None));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["made_writable"], 1, "{removed}");
+        assert!(!path.exists());
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
     }
     #[test]

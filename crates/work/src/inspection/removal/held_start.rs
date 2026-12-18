@@ -257,6 +257,7 @@ fn report(a: &Allocation, shown: Shown, used: Used) -> Report {
         unpreserved_commits: used.unpreserved,
         discarded: None,
         branch: None,
+        made_writable: 0,
     }
 }
 
@@ -284,6 +285,7 @@ pub(super) fn command(
     ))?;
     let removed = simple::present(&a)?;
     let mut kept = Vec::new();
+    let mut made_writable = 0;
     if removed {
         let current = own_checkout(invocation, &a)?;
         if current.common_git_dir != Path::new(&common) {
@@ -304,6 +306,7 @@ pub(super) fn command(
         checked(lock.revalidate(store))?;
         checked(guard.revalidate(store))?;
         simple::preserve_head(invocation, &a, &found.roots)?;
+        made_writable = writable::make_writable(&a.destination)?;
         simple::remove(invocation, &a, &found.excludes, false)?;
         lock.after_tree_write();
         kept = found.roots;
@@ -368,12 +371,15 @@ pub(super) fn command(
         },
     ))?;
     commit(tx)?;
-    Ok(report(
-        &a,
-        Shown::Released,
-        Used {
-            roots: kept,
-            ..Used::default()
-        },
-    ))
+    Ok(Report {
+        made_writable,
+        ..report(
+            &a,
+            Shown::Released,
+            Used {
+                roots: kept,
+                ..Used::default()
+            },
+        )
+    })
 }
