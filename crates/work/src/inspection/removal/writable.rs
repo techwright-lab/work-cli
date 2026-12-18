@@ -24,8 +24,8 @@ const FOLDER: OFlags = OFlags::RDONLY
 fn cannot(path: &Path, what: &str, e: rustix::io::Errno) -> String {
     format!(
         "work cannot {what} the folder {} ({}); git worktree remove would stop half way in it; \
-         give it the write bit (chmod u+w) or remove it, then run the same command again; \
-         capacity held",
+         give its owner read, enter and write (chmod u+rwx) or remove it, then run the same \
+         command again; capacity held",
         path.display(),
         std::io::Error::from(e)
     )
