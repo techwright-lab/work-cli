@@ -332,8 +332,7 @@ stay.
 
 Git cannot delete the entries of a folder with no write bit, for example the
 read-only folders of a Go module cache: `git worktree remove` stops half way,
-after it deleted the registration, and leaves the folder, often with no
-`.git`. So
+deletes the registration, and leaves the folder, often with no `.git`. So
 after that check, before `git worktree remove`, each removal gives the write
 bit of the owner to each folder of the checkout that lacks it, the folder
 itself included. Work opens each folder relative to its parent and follows no
@@ -423,8 +422,8 @@ example after a commit on a detached HEAD, Work names it and keeps the charge.
 Put it on a branch, then run the same command again. Work also refuses if the
 checkout's identity or its finish record changed. If Git stopped half way and
 left the folder, with no `.git` or with the `.git` file of a registration that
-it deleted, Work deletes the rest as described above. Any
-other state keeps the charge and you correct it by hand.
+it deleted, Work deletes the rest as described above. Any other state keeps the
+charge and you correct it by hand.
 
 A per-worktree ref that names a tag is preserved through its commit. A
 per-worktree ref that names no commit, for example a tree, refuses the removal.

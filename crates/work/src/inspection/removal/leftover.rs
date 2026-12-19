@@ -112,12 +112,12 @@ fn cannot(path: &Path, what: &str, e: impl std::fmt::Display, held: bool) -> Str
 }
 
 /// Whether the `.git` entry of the open `folder`, whose `stat` is given, is
-/// the file that Git leaves when it stops half way: Git deletes the
-/// registration first, and the entries of the folder in the order of the file
-/// system, so `.git` can stay. It is that file when it is a regular file of one
-/// line `gitdir: PATH`, read with no link followed, and PATH is directly below
-/// the folder `worktrees` of `common` and is gone. `None` when it is, else the
-/// check that it fails.
+/// the file that Git leaves when it stops half way: Git deletes the entries of
+/// the folder in the order of the file system, stops at the first that it
+/// cannot delete, and then deletes the registration, so `.git` can stay. It is
+/// that file when it is a regular file of one line `gitdir: PATH`, read with no
+/// link followed, and PATH is directly below the folder `worktrees` of `common`
+/// and is gone. `None` when it is, else the check that it fails.
 fn left_by_git(
     folder: &OwnedFd,
     stat: &rfs::Stat,
