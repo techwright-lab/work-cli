@@ -298,8 +298,9 @@ fn detached_checkout_is_explicitly_unsupported_and_retained() {
 }
 
 // A start that fails after it charged its checkout leaves it held. When it
-// never became ready and its folder and Git registration are gone, the
-// operator's confirmation ends the charge; Work deletes nothing of it.
+// never became ready and its folder and Git registration are gone, or its
+// folder is empty and Git does not list it, the operator's confirmation ends
+// the charge; Work deletes nothing else of it.
 #[test]
 fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     let f = Fixture::new();
@@ -327,14 +328,15 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     let preview = json(command(&f, &["remove", "held"]));
     assert_eq!(preview["outcome"], "preview");
     assert_eq!(preview["charge_retained"], true);
-    for refused in [&["--discard"][..], &["--delete-branch"], &["--no-preserve"]] {
+    for refused in [&["--discard"][..], &["--no-preserve"]] {
         let mut args = vec!["remove", "held", "--confirm-stopped"];
         args.extend(refused);
         assert!(!command(&f, &args).status.success(), "{refused:?}");
     }
-    // A folder that the failed start left is the operator's to dispose of: it
-    // is not the checkout of the store, so removal deletes nothing in it.
+    // A folder with a file at the path is the operator's to dispose of: it is
+    // not the checkout of the store, so removal deletes nothing in it.
     std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("notes"), b"work\n").unwrap();
     let left = command(&f, &["remove", "held", "--confirm-stopped"]);
     assert!(!left.status.success());
     assert!(String::from_utf8(left.stderr)
@@ -343,13 +345,15 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     assert!(String::from_utf8(left.stdout)
         .unwrap()
         .contains(r#""reason_code":"not_checkout""#));
-    assert!(path.is_dir());
+    assert_eq!(std::fs::read(path.join("notes")).unwrap(), b"work\n");
     assert_eq!(json(command(&f, &["status", "--json"]))["charged"], 1);
-    std::fs::remove_dir(&path).unwrap();
+    // Empty, it is the folder that the start left before Git wrote in it.
+    std::fs::remove_file(path.join("notes")).unwrap();
 
     let released = json(command(&f, &["remove", "held", "--confirm-stopped"]));
     assert_eq!(released["outcome"], "released");
     assert_eq!(released["charge_retained"], false);
+    assert!(!path.exists());
     let status = json(command(&f, &["status", "--json"]));
     assert_eq!(status["charged"], 0);
     assert_eq!(status["checkouts"][0]["state"], "retired");

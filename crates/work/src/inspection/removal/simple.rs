@@ -460,8 +460,18 @@ pub(super) fn delete_branch(
     let common = identity(a)?
         .common_git_dir
         .to_str()
-        .ok_or("unsupported common path")?
-        .to_owned();
+        .ok_or("unsupported common path")?;
+    branch_in(invocation, common, name, preserved(record), delete).map(Some)
+}
+/// The rule of `delete_branch` for the branch `name` of the repository of the
+/// common Git directory `common`, whose tip `preserved` commits can hold.
+pub(super) fn branch_in(
+    invocation: &Invocation,
+    common: &str,
+    name: String,
+    preserved: &[String],
+    delete: bool,
+) -> Result<BranchResult> {
     let reference = format!("refs/heads/{name}");
     let found = run(
         invocation,
@@ -469,7 +479,7 @@ pub(super) fn delete_branch(
         "git show-ref",
         &[
             "--git-dir",
-            &common,
+            common,
             "show-ref",
             "--verify",
             "--hash",
@@ -477,18 +487,18 @@ pub(super) fn delete_branch(
         ],
     )?;
     if !found.status.success() {
-        return Ok(Some(BranchResult {
+        return Ok(BranchResult {
             name,
             deleted: true,
             reason: None,
-        }));
+        });
     }
     if !delete {
-        return Ok(Some(BranchResult {
+        return Ok(BranchResult {
             name,
             deleted: false,
             reason: Some(BRANCH_KEPT),
-        }));
+        });
     }
     let tip = object_id(
         std::str::from_utf8(&found.stdout)
@@ -497,32 +507,32 @@ pub(super) fn delete_branch(
     )?;
     let mut args = vec![
         "--git-dir",
-        common.as_str(),
+        common,
         "rev-list",
         "--max-count=1",
         tip.as_str(),
         "--not",
         "--remotes",
     ];
-    args.extend(preserved(record).iter().map(String::as_str));
+    args.extend(preserved.iter().map(String::as_str));
     if !success(invocation, None, "git rev-list", &args)?.is_empty() {
-        return Ok(Some(BranchResult {
+        return Ok(BranchResult {
             name,
             deleted: false,
             reason: Some(BRANCH_KEPT),
-        }));
+        });
     }
     success(
         invocation,
         None,
         "git update-ref",
-        &["--git-dir", &common, "update-ref", "-d", &reference, &tip],
+        &["--git-dir", common, "update-ref", "-d", &reference, &tip],
     )?;
-    Ok(Some(BranchResult {
+    Ok(BranchResult {
         name,
         deleted: true,
         reason: None,
-    }))
+    })
 }
 pub(super) fn present(a: &Allocation) -> Result<bool> {
     match std::fs::symlink_metadata(&a.destination) {

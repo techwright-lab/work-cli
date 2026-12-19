@@ -4,8 +4,9 @@
 //! never became ready (no caller and no writer had it), and a fresh observation
 //! shows that nothing of it is left to keep: its folder and its Git
 //! registration are gone, or its folder holds no work (see `unused`), and Git
-//! removes it. Then the operator's confirmation that writers stopped ends the
-//! charge.
+//! removes it, or its folder is empty and Git does not list it (see `empty`),
+//! and Work removes it with `rmdir`. Then the operator's confirmation that
+//! writers stopped ends the charge.
 //!
 //! A checkout that was ready, and that a later start held, can have had a
 //! caller or a writer. Its history has readiness and nothing beside it. Its
@@ -14,12 +15,17 @@
 //! Git, without force, deletes the folder with its ignored files and the
 //! private Git folder with its reflog. Work deletes nothing else here, and the
 //! allocation record and its events stay.
+//!
+//! With `--delete-branch`, the branch of the held checkout goes after the
+//! release with the rule of `simple::delete_branch`; a branch that another
+//! worktree has checked out stays (see `checked_out`).
 use super::*;
 use crate::allocate::Allocation;
 
 const STAGE: &str = "released";
 const REASON: &str = "held start released: never ready, checkout and Git registration gone, operator confirmed that writers stopped";
 const REASON_REMOVED: &str = "held start released: never ready, its checkout held no work and Git removed it, operator confirmed that writers stopped";
+const REASON_EMPTY: &str = "held start released: never ready, its folder was empty and Git did not list it, Work removed the folder, operator confirmed that writers stopped";
 const REASON_READY: &str = "held checkout released: ready once, checkout and Git registration gone, operator confirmed that writers stopped";
 const REASON_READY_REMOVED: &str = "held checkout released: ready once, its checkout had no modified or untracked file, Work preserved its HEAD and Git removed it, operator confirmed that writers stopped";
 const LEFT: &str = "Work does not know what Git wrote there; inspect it, keep what you need, remove the folder and its Git registration (git worktree remove --force --force PATH), then run the same command again; capacity held";
@@ -58,6 +64,16 @@ enum History {
     /// A checkout that became ready, then a later start held it.
     ReadyOnce,
     Released,
+}
+/// What the release found at the destination of the held checkout.
+#[derive(Clone, Copy, PartialEq)]
+enum Folder {
+    /// The folder and the Git registration are gone.
+    Gone,
+    /// The checkout of the record (see `own_checkout`).
+    Checkout,
+    /// An empty folder that Git does not list (see `empty`).
+    Empty,
 }
 /// The tables of a lifecycle beside the start: a row in any of them means a
 /// caller, a writer or another operation had the checkout.
@@ -167,6 +183,27 @@ fn unused(
     }
     Ok(())
 }
+/// Whether the folder at the destination of `a`, which is there, is an empty
+/// folder that a failed start left before Git wrote in it: a folder, not a
+/// link, whose parent is the folder of the destination of the record (its
+/// path, reached through no link), with no entry, which Git of the common Git
+/// folder `common` does not list. Work runs no Git command in it, and `rmdir`
+/// deletes it only while it is empty.
+fn empty(invocation: &crate::git::GitInvocation, a: &Allocation, common: &str) -> Result<bool> {
+    let parent = a.destination.parent().ok_or("missing parent")?;
+    let metadata =
+        std::fs::symlink_metadata(&a.destination).map_err(|e| format!("checkout path: {e}"))?;
+    if !metadata.is_dir()
+        || std::fs::canonicalize(parent).map_err(|e| format!("checkout parent: {e}"))? != parent
+        || std::fs::read_dir(&a.destination)
+            .map_err(|e| format!("checkout path: {e}"))?
+            .next()
+            .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(!simple::registered_in(invocation, common, &a.destination)?)
+}
 /// What the release of a checkout that was ready once keeps and loses.
 #[derive(Default)]
 struct Used {
@@ -232,8 +269,8 @@ fn used(
 #[derive(Clone, Copy)]
 enum Shown {
     Released,
-    /// The preview of a release, with the history and whether the folder is there.
-    Preview(History, bool),
+    /// The preview of a release, with the history and what is at the destination.
+    Preview(History, Folder),
 }
 fn report(a: &Allocation, shown: Shown, used: Used) -> Report {
     Report {
@@ -248,10 +285,11 @@ fn report(a: &Allocation, shown: Shown, used: Used) -> Report {
         preserved_refs: references(a.checkout, &used.roots),
         next_action: match shown {
             Shown::Released => "none; the branch is retained; the task can start again",
-            Shown::Preview(History::ReadyOnce, true) => "this held checkout was ready once, so a caller or a writer can have used it; its folder has no modified or untracked file; stop all agents and editors, then repeat with --confirm-stopped: Work keeps HEAD and each per-worktree ref in preserved_refs, git worktree remove deletes the folder with the files in ignored_files and its private Git folder with its reflog, which loses the commits in unpreserved_commits, and its charge ends",
-            Shown::Preview(History::ReadyOnce, false) => "this held checkout was ready once, so a caller or a writer can have used it; its folder and Git registration are gone, so nothing of it is left to lose; stop all agents and editors, then repeat with --confirm-stopped to end its charge",
-            Shown::Preview(_, true) => "a start that failed left this checkout held; it never became ready, and its folder holds no work: its HEAD is the base commit, with no changed, untracked or ignored file; stop all agents and editors, then repeat with --confirm-stopped: git worktree remove deletes the folder, and its charge ends",
-            Shown::Preview(_, false) => "a start that failed left this checkout held; it never became ready, and its folder and Git registration are gone; stop all agents and editors, then repeat with --confirm-stopped to end its charge",
+            Shown::Preview(_, Folder::Empty) => "a start that failed left this checkout held; it never became ready, and its folder is empty and Git does not list it: Git never wrote in it; stop all agents and editors, then repeat with --confirm-stopped: Work removes the empty folder with rmdir, and its charge ends",
+            Shown::Preview(History::ReadyOnce, Folder::Checkout) => "this held checkout was ready once, so a caller or a writer can have used it; its folder has no modified or untracked file; stop all agents and editors, then repeat with --confirm-stopped: Work keeps HEAD and each per-worktree ref in preserved_refs, git worktree remove deletes the folder with the files in ignored_files and its private Git folder with its reflog, which loses the commits in unpreserved_commits, and its charge ends",
+            Shown::Preview(History::ReadyOnce, Folder::Gone) => "this held checkout was ready once, so a caller or a writer can have used it; its folder and Git registration are gone, so nothing of it is left to lose; stop all agents and editors, then repeat with --confirm-stopped to end its charge",
+            Shown::Preview(_, Folder::Checkout) => "a start that failed left this checkout held; it never became ready, and its folder holds no work: its HEAD is the base commit, with no changed, untracked or ignored file; stop all agents and editors, then repeat with --confirm-stopped: git worktree remove deletes the folder, and its charge ends",
+            Shown::Preview(_, Folder::Gone) => "a start that failed left this checkout held; it never became ready, and its folder and Git registration are gone; stop all agents and editors, then repeat with --confirm-stopped to end its charge",
         },
         ignored_files: used.ignored,
         unpreserved_commits: used.unpreserved,
@@ -270,24 +308,61 @@ pub(super) fn command(
     (a, common): (Allocation, String),
     options: Options,
 ) -> Result<Report> {
-    if options.discard || options.delete_branch || options.no_preserve {
-        return Err("--discard, --delete-branch and --no-preserve do not apply to a held start: Work deletes nothing of it; capacity held".into());
+    if options.discard || options.no_preserve {
+        return Err("--discard and --no-preserve do not apply to a held start: Work deletes no work of it; capacity held".into());
     }
+    // With --delete-branch: the branch of the held checkout, with the rule of
+    // `simple::delete_branch`, unless another worktree has it checked out;
+    // with `delete` false, only report.
+    let branch = |kept: &[String], delete: bool| -> Result<Option<BranchResult>> {
+        match a.request.branch.clone().filter(|_| options.delete_branch) {
+            Some(name) if checked_out(invocation, &common, &name)? => Ok(Some(BranchResult {
+                name,
+                deleted: false,
+                reason: Some(BRANCH_CHECKED_OUT),
+            })),
+            Some(name) => simple::branch_in(invocation, &common, name, kept, delete).map(Some),
+            None => Ok(None),
+        }
+    };
     let recorded = {
         let _phase = store.sql_phase();
         history(&store.conn, a.checkout)?
     };
     if recorded == History::Released {
-        return Ok(report(&a, Shown::Released, Used::default()));
+        return Ok(released(&a, Vec::new(), branch(&[], false)?, 0));
     }
     let mut lock = unlocked_common(AllocationCommonLock::acquire(
         store,
         std::path::Path::new(&common),
     ))?;
-    let removed = simple::present(&a)?;
+    let folder = if !simple::present(&a)? {
+        Folder::Gone
+    } else if recorded == History::FailedStart && empty(invocation, &a, &common)? {
+        Folder::Empty
+    } else {
+        Folder::Checkout
+    };
     let mut kept = Vec::new();
     let mut made_writable = 0;
-    if removed {
+    if folder == Folder::Empty {
+        if !options.confirmed {
+            return Ok(report(
+                &a,
+                Shown::Preview(recorded, Folder::Empty),
+                Used::default(),
+            ));
+        }
+        checked(lock.revalidate(store))?;
+        checked(guard.revalidate(store))?;
+        std::fs::remove_dir(&a.destination).map_err(|e| {
+            format!(
+                "work cannot remove the empty folder {} of this held start ({e}); when a file is in it now, it is not empty: inspect it, then run the same command again; capacity held",
+                a.destination.display()
+            )
+        })?;
+    }
+    if folder == Folder::Checkout {
         let current = own_checkout(invocation, &a)?;
         if current.common_git_dir != Path::new(&common) {
             return Err(not_checkout(
@@ -302,7 +377,11 @@ pub(super) fn command(
             Used::default()
         };
         if !options.confirmed {
-            return Ok(report(&a, Shown::Preview(recorded, true), found));
+            return Ok(report(
+                &a,
+                Shown::Preview(recorded, Folder::Checkout),
+                found,
+            ));
         }
         checked(lock.revalidate(store))?;
         checked(guard.revalidate(store))?;
@@ -322,10 +401,17 @@ pub(super) fn command(
         return Err("a start that failed left a Git registration of this held checkout: inspect it, remove it (git worktree prune, after git worktree unlock PATH when Git locked it), then run the same command again; capacity held".into());
     }
     if !options.confirmed {
-        return Ok(report(&a, Shown::Preview(recorded, false), Used::default()));
+        return Ok(report(
+            &a,
+            Shown::Preview(recorded, Folder::Gone),
+            Used::default(),
+        ));
     }
     checked(lock.revalidate(store))?;
     checked(guard.revalidate(store))?;
+    // The folder and the registration are gone. The branch goes before the
+    // charge ends, so that a repeat after a failure completes both.
+    let branch = branch(&kept, true)?;
     let lease = checked(store.authority_lease())?;
     checked(guard.revalidate_under_lease(store, &lease))?;
     let role = store.schema_role();
@@ -361,26 +447,61 @@ pub(super) fn command(
             operation: a.request.operation,
             stage: STAGE.into(),
             reason: Some(
-                match (recorded, removed) {
-                    (History::ReadyOnce, true) => REASON_READY_REMOVED,
-                    (History::ReadyOnce, false) => REASON_READY,
-                    (_, true) => REASON_REMOVED,
-                    (_, false) => REASON,
+                match (recorded, folder) {
+                    (History::ReadyOnce, Folder::Gone) => REASON_READY,
+                    (History::ReadyOnce, _) => REASON_READY_REMOVED,
+                    (_, Folder::Gone) => REASON,
+                    (_, Folder::Checkout) => REASON_REMOVED,
+                    (_, Folder::Empty) => REASON_EMPTY,
                 }
                 .into(),
             ),
         },
     ))?;
     commit(tx)?;
-    Ok(Report {
+    Ok(released(&a, kept, branch, made_writable))
+}
+const BRANCH_CHECKED_OUT: &str = "another worktree has the branch checked out; the branch stays";
+/// Whether a worktree of the repository of the common Git directory `common`
+/// has the branch `name` checked out. When the release asks, the folder and
+/// the registration of the held checkout are gone, so this is another
+/// worktree: a `--reuse-branch` start of its branch fails at `git worktree add`.
+fn checked_out(invocation: &crate::git::GitInvocation, common: &str, name: &str) -> Result<bool> {
+    let listing = simple::success(
+        invocation,
+        None,
+        "git worktree list",
+        &["--git-dir", common, "worktree", "list", "--porcelain", "-z"],
+    )?;
+    let target = format!("branch refs/heads/{name}");
+    Ok(listing
+        .split(|c| *c == 0)
+        .any(|field| field == target.as_bytes()))
+}
+/// The report of a release: `kept` are the preserved commits.
+fn released(
+    a: &Allocation,
+    kept: Vec<String>,
+    branch: Option<BranchResult>,
+    made_writable: usize,
+) -> Report {
+    let deleted = branch.as_ref().is_some_and(|b| b.deleted);
+    let shown = report(
+        a,
+        Shown::Released,
+        Used {
+            roots: kept,
+            ..Used::default()
+        },
+    );
+    Report {
+        next_action: if deleted {
+            "none; the branch is deleted; the task can start again"
+        } else {
+            shown.next_action
+        },
+        branch,
         made_writable,
-        ..report(
-            &a,
-            Shown::Released,
-            Used {
-                roots: kept,
-                ..Used::default()
-            },
-        )
-    })
+        ..shown
+    }
 }

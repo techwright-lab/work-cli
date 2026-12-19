@@ -277,10 +277,13 @@ the same task, with the same or a new `--operation`. The charge counts against
   per-worktree ref and no changed, untracked or ignored file, and its private
   Git folder holds only the files that removal accepts. Then
   `git worktree remove`, without force, deletes the folder and its
-  registration. Work deletes nothing else of a held start. When the failed
-  start left another folder or a registration (Git may have locked it),
-  inspect it, keep what you need, and remove it yourself, for example with
-  `git worktree remove --force --force PATH`;
+  registration. Or its folder is empty and Git does not list it: the start
+  failed before Git wrote in it. The folder is a folder, not a link, its
+  parent is the folder of the recorded path, and Work removes it with `rmdir`,
+  which fails on a folder that is not empty. Work deletes nothing else of a
+  held start. When the failed start left another folder or a registration
+  (Git may have locked it), inspect it, keep what you need, and remove it
+  yourself, for example with `git worktree remove --force --force PATH`;
 - the operator confirms with `--confirm-stopped` that all agents and editors
   stopped.
 
@@ -288,8 +291,15 @@ the same task, with the same or a new `--operation`. The charge counts against
 retires the checkout with `outcome` `released` and ends its charge. The
 allocation record stays, and the events of the checkout get an
 `allocation_stage` event with `stage` `released`. The branch stays. The task
-can start again. `--discard`, `--delete-branch` and `--no-preserve` do not apply
-to a held start.
+can start again. With `--delete-branch`, the branch goes after the folder and
+the registration, before the charge ends, with the rule of a removal: Work
+deletes it only when a preserved commit or a remote-tracking ref holds its tip.
+A failed start leaves its branch at the base commit, so it goes when a
+remote-tracking ref holds the base commit; otherwise it stays. A branch that
+another worktree has checked out stays too: a `--reuse-branch` start of such a
+branch fails at `git worktree add` and holds. The report shows `branch` with
+`name`, `deleted` and, when the branch stays, `reason`. `--discard` and
+`--no-preserve` do not apply to a held start.
 
 A checkout that was ready, and that a later start or finish could not observe,
 is `held` too. A caller or a writer can have used it, so its preview shows what
