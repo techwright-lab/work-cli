@@ -355,8 +355,9 @@ fn commits_made_off_branch_after_a_refusal_must_be_put_on_a_branch() {
 mod unattended;
 
 // A start that fails after it charged its checkout leaves it held. When it
-// never became ready and its folder and Git registration are gone, the
-// operator's confirmation ends the charge; Work deletes nothing of it.
+// never became ready and its folder and Git registration are gone, or its
+// folder is empty and Git does not list it, the operator's confirmation ends
+// the charge; Work deletes nothing else of it.
 #[test]
 fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     let f = Fixture::new();
@@ -375,9 +376,10 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     let preview = f.json(&["remove", "held"]);
     assert_eq!(preview["outcome"], "preview");
     assert_eq!(preview["charge_retained"], true);
-    // A folder that the failed start left is not the checkout of the store, so
+    // A folder with a file at the path is not the checkout of the store, so
     // removal deletes nothing in it.
     fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("notes"), b"work\n").unwrap();
     let left = f.work(&["remove", "held", "--confirm-stopped"]);
     assert!(!left.status.success());
     assert!(String::from_utf8(left.stderr)
@@ -386,12 +388,14 @@ fn a_held_start_ends_its_charge_only_when_gone_and_confirmed() {
     assert!(String::from_utf8(left.stdout)
         .unwrap()
         .contains(r#""reason_code":"not_checkout""#));
-    assert!(path.is_dir());
+    assert_eq!(fs::read(path.join("notes")).unwrap(), b"work\n");
     assert_eq!(f.charged(), 1);
-    fs::remove_dir(&path).unwrap();
+    // Empty, it is the folder that the start left before Git wrote in it.
+    fs::remove_file(path.join("notes")).unwrap();
 
     let released = f.json(&["remove", "held", "--confirm-stopped"]);
     assert_eq!(released["outcome"], "released");
+    assert!(!path.exists());
     assert_eq!(f.charged(), 0);
     let checkout = f.start("held");
     assert!(checkout.join(".git").is_file());
