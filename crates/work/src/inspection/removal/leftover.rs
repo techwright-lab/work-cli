@@ -1,12 +1,15 @@
 //! The folder on disk again: a folder at the destination of a checkout whose
-//! removal Git stopped half way, or whose removal is recorded. It has no `.git`
-//! of its own, so work runs no Git command in it.
+//! removal Git stopped half way, or whose removal is recorded. It is no Git
+//! checkout any more, so work runs no Git command in it.
 //!
 //! - **Half way.** The record has the intent, Git does not list the folder,
-//!   and the folder is there with no `.git`: `git worktree remove` deleted the
-//!   registration and stopped. When the device and inode of the folder are
-//!   those of the record's checkout identity, it is the folder that the start
-//!   made and Git began to delete.
+//!   and the folder is there: `git worktree remove` deleted the registration
+//!   and stopped. When the device and inode of the folder are those of the
+//!   record's checkout identity, it is the folder that the start made and Git
+//!   began to delete. Git deletes the entries in the order of the file system,
+//!   so its `.git` file can stay: a regular file of one line `gitdir: PATH`
+//!   whose PATH is directly below the folder `worktrees` of the common Git
+//!   folder and is gone is part of the leftover; each other `.git` refuses.
 //! - **A retired checkout.** A writer made the folder again after the removal.
 //!   When its parent is the folder of the removal record (device and inode),
 //!   it is a folder on the device of that parent and no mount point, has no
@@ -40,7 +43,7 @@ pub(crate) struct Leftover {
 #[derive(Clone, Copy)]
 pub(super) enum Case<'a> {
     /// The removal that Git stopped half way: the folder of the checkout
-    /// identity of the record.
+    /// identity of the record, with the `.git` file that Git left or none.
     HalfWay,
     /// A retired checkout: a new folder whose parent is that of the removal
     /// record.
@@ -108,6 +111,60 @@ fn cannot(path: &Path, what: &str, e: impl std::fmt::Display, held: bool) -> Str
     )
 }
 
+/// Whether the `.git` entry of the open `folder`, whose `stat` is given, is
+/// the file that Git leaves when it stops half way: Git deletes the
+/// registration first, and the entries of the folder in the order of the file
+/// system, so `.git` can stay. It is that file when it is a regular file of one
+/// line `gitdir: PATH`, read with no link followed, and PATH is directly below
+/// the folder `worktrees` of `common` and is gone. `None` when it is, else the
+/// check that it fails.
+fn left_by_git(
+    folder: &OwnedFd,
+    stat: &rfs::Stat,
+    common: &Path,
+) -> std::io::Result<Option<&'static str>> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    const NOT_A_FILE: Option<&str> = Some("its .git is not a regular file");
+    const NOT_ONE_LINE: Option<&str> = Some("its .git is not one line gitdir: PATH");
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Ok(NOT_A_FILE);
+    }
+    let flags =
+        rfs::OFlags::RDONLY | rfs::OFlags::NOFOLLOW | rfs::OFlags::NONBLOCK | rfs::OFlags::CLOEXEC;
+    let file = match rfs::openat(folder, c".git", flags, Mode::empty()) {
+        Ok(file) => std::fs::File::from(file),
+        Err(rustix::io::Errno::LOOP) => return Ok(NOT_A_FILE),
+        Err(e) => return Err(e.into()),
+    };
+    let opened = file.metadata()?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (stat.st_dev, stat.st_ino) {
+        return Ok(NOT_A_FILE);
+    }
+    // One line of a path, as `retirement` reads the `.git` of a checkout.
+    let longest = crate::quarantine_journal::MAX_PATH_BYTES + b"gitdir: \n".len();
+    let mut bytes = Vec::new();
+    file.take(longest as u64 + 1).read_to_end(&mut bytes)?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let named = match line.strip_prefix(b"gitdir: ") {
+        Some(named) if bytes.len() <= longest && !named.is_empty() && !named.contains(&b'\n') => {
+            Path::new(std::ffi::OsStr::from_bytes(named))
+        }
+        _ => return Ok(NOT_ONE_LINE),
+    };
+    if named.file_name().is_none() || named.parent() != Some(&common.join("worktrees")) {
+        return Ok(Some(
+            "its .git names no folder directly below the worktrees folder of the common Git folder",
+        ));
+    }
+    match std::fs::symlink_metadata(named) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => Ok(Some(
+            "its .git names a Git registration that is still there",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens and checks the folder at the destination of `a` for `case`.
 pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> Result<Found> {
     let held = matches!(case, Case::HalfWay);
@@ -168,15 +225,23 @@ pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> R
     if mount_root(&folder).map_err(|e| cannot(&path, "read", std::io::Error::from(e), held))? {
         return Err(refuse("it is a mount point"));
     }
-    match rfs::statat(&folder, c".git", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => return Err(refuse("it has a .git entry")),
-        Err(rustix::io::Errno::NOENT) => {}
-        Err(e) => return Err(cannot(&path, "read", std::io::Error::from(e), held)),
+    let common_dir = &identity(a)?.common_git_dir;
+    match (
+        case,
+        rfs::statat(&folder, c".git", AtFlags::SYMLINK_NOFOLLOW),
+    ) {
+        (_, Err(rustix::io::Errno::NOENT)) => {}
+        (Case::HalfWay, Ok(stat)) => {
+            if let Some(failed) = left_by_git(&folder, &stat, common_dir)
+                .map_err(|e| cannot(&path.join(".git"), "read", e, held))?
+            {
+                return Err(refuse(failed));
+            }
+        }
+        (Case::Retired(_), Ok(_)) => return Err(refuse("it has a .git entry")),
+        (_, Err(e)) => return Err(cannot(&path, "read", std::io::Error::from(e), held)),
     }
-    let common = identity(a)?
-        .common_git_dir
-        .to_str()
-        .ok_or("unsupported common path")?;
+    let common = common_dir.to_str().ok_or("unsupported common path")?;
     if simple::registered_in(invocation, common, &path)? {
         return Err(refuse("Git of the common Git folder lists it"));
     }

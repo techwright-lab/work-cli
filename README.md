@@ -332,7 +332,8 @@ stay.
 
 Git cannot delete the entries of a folder with no write bit, for example the
 read-only folders of a Go module cache: `git worktree remove` stops half way,
-after it deleted the registration, and leaves the folder with no `.git`. So
+after it deleted the registration, and leaves the folder, often with no
+`.git`. So
 after that check, before `git worktree remove`, each removal gives the write
 bit of the owner to each folder of the checkout that lacks it, the folder
 itself included. Work opens each folder relative to its parent and follows no
@@ -366,15 +367,21 @@ reconcile capacity. If the native outcome is unknown, the checkout remains
 charged and removal will not replay. `status` reports that hold for manual
 investigation.
 
-Work deletes a folder at the destination with no `.git` of its own in two
-cases only, and runs no Git command in it:
+Work deletes a folder at the destination that is no Git checkout any more in
+two cases only, and runs no Git command in it:
 
 - **Git stopped half way.** The removal recorded its intent, Git no longer
-  lists the folder, and the folder is there with no `.git`, with the files
-  that Git could not delete. When its device and inode are those of the
-  folder that the start made, the preview lists the rest in `leftover` (a
-  count and the first ten paths), and `--confirm-stopped` deletes it, checks
-  its absence and records the removal, as Git would have.
+  lists the folder, and the folder is there with the files that Git could not
+  delete. When its device and inode are those of the folder that the start
+  made, the preview lists the rest in `leftover` (a count and the first ten
+  paths), and `--confirm-stopped` deletes it, checks its absence and records
+  the removal, as Git would have. Git deletes the entries in the order in
+  which the file system lists them, so the checkout's `.git` file can stay.
+  It is part of the leftover, listed as each other entry, when it is a
+  regular file (not a link or a folder) of one line `gitdir: PATH`, and PATH
+  is directly below the folder `worktrees` of the checkout's common Git
+  folder and is gone, because Git deleted the registration. Any other `.git`
+  refuses.
 - **A removed checkout's folder is on disk again.** When the parent of the
   destination is the folder of the removal record (device and inode), the
   destination is a folder on the same device and no mount point, it has no
@@ -386,7 +393,7 @@ Work deletes each entry of the folder, follows no symbolic link, gives a
 folder with no write bit that bit first (counted in `made_writable`), and
 does not enter a folder on another device or a mount point. Any other folder
 at the destination, for example a new folder where Git stopped half way, a
-folder with a `.git`, or one whose parent was replaced, refuses with
+folder with another `.git`, or one whose parent was replaced, refuses with
 `not_checkout` and stays.
 
 ### Removal on macOS
@@ -415,7 +422,8 @@ A commit made in the checkout since then must be on a branch. If it is not, for
 example after a commit on a detached HEAD, Work names it and keeps the charge.
 Put it on a branch, then run the same command again. Work also refuses if the
 checkout's identity or its finish record changed. If Git stopped half way and
-left the folder with no `.git`, Work deletes the rest as described above. Any
+left the folder, with no `.git` or with the `.git` file of a registration that
+it deleted, Work deletes the rest as described above. Any
 other state keeps the charge and you correct it by hand.
 
 A per-worktree ref that names a tag is preserved through its commit. A
