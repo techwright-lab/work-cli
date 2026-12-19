@@ -59,6 +59,10 @@ pub(crate) struct Report {
     /// Git removed it (see `writable`).
     #[serde(skip_serializing_if = "is_zero")]
     pub made_writable: usize,
+    /// A folder on disk again: what it holds, which removal deletes (see
+    /// `leftover`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leftover: Option<leftover::Leftover>,
 }
 fn is_zero(count: &usize) -> bool {
     *count == 0
@@ -113,6 +117,7 @@ fn report(checkout: Uuid, path: PathBuf, roots: &[String], removed: bool) -> Rep
         discarded: None,
         branch: None,
         made_writable: 0,
+        leftover: None,
     }
 }
 fn completion(store: &Store, checkout: Uuid) -> Result<crate::allocate::Allocation> {
@@ -607,6 +612,7 @@ fn publish(
 // Git's own refusal of modified and untracked files is the safety check. When
 // the caller discards local content, both platforms use Git's own removal.
 mod held_start;
+mod leftover;
 mod simple;
 mod writable;
 #[cfg(target_os = "macos")]
@@ -657,6 +663,22 @@ pub(crate) fn command(
             // are not work, continues, or is reported, on its own path.
             drop((common, guard, store));
             return simple::command(invocation, config, checkout, options);
+        }
+        if h.phase == "removed" && simple::present(a)? {
+            return leftover::retired(invocation, a, &h.record, confirmed);
+        }
+        if h.phase == "intent" && simple::present(a)? && !simple::registered(invocation, a)? {
+            // Git stopped half way: it deleted the registration and left the
+            // folder, which work deletes when it is the folder of the record.
+            let mut b = Budget::with_git(invocation);
+            return leftover::half_way(
+                invocation,
+                (&mut store, &guard, &mut common),
+                a,
+                &h,
+                confirmed,
+                || absent(a, &h.record, &mut b).map_err(|e| format!("absence check: {e}")),
+            );
         }
         if h.phase == "intent" {
             return Err("previous removal outcome unknown; capacity held; manual investigation required (no replay)".into());
@@ -2042,6 +2064,349 @@ mod tests {
         assert_eq!(removed["made_writable"], 1, "{removed}");
         assert!(!path.exists());
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    /// How the folder is left where Git stopped half way.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Left {
+        /// By `git worktree remove` on a folder with no write bit: which
+        /// entries Git deleted before it stopped, `.git` among them, depends
+        /// on the order in which the file system lists them.
+        ByGit,
+        /// By hand, as Git leaves it when it lists `.git` late: the
+        /// registration is gone and the `.git` file stays.
+        GitFile,
+        /// By hand, as Git leaves it when it lists `.git` early: the
+        /// registration and the `.git` file are gone.
+        NoGit,
+    }
+    const LEFT: [Left; 3] = [Left::ByGit, Left::GitFile, Left::NoGit];
+    /// The registration that the `.git` file of the folder `path` names.
+    fn named_registration(path: &Path) -> PathBuf {
+        let text = std::fs::read_to_string(path.join(".git")).unwrap();
+        PathBuf::from(
+            text.trim_end_matches('\n')
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        )
+    }
+    /// A removal that Git stopped half way, as `git worktree remove` does on
+    /// a folder with no write bit: the record has the intent of the removal
+    /// that `options` give, Git lists the folder no more, and the folder is
+    /// there, as `left` says, with the read-only `tmp/gomod/m` and its file.
+    fn stopped_half_way(f: &ManagedFixture, options: &[&str], left: Left) {
+        let mut args = vec!["remove", "inspection", "--confirm-stopped"];
+        args.extend(options);
+        let interrupted = invoke(f, &args, Some("after_intent"));
+        assert!(!interrupted.status.success(), "{interrupted:?}");
+        let path = &f.allocation.destination;
+        std::fs::create_dir_all(path.join("tmp/gomod/m")).unwrap();
+        std::fs::write(path.join("tmp/gomod/m/f"), "x").unwrap();
+        chmod(&path.join("tmp/gomod/m"), 0o555);
+        if left == Left::ByGit {
+            let git = Command::new("git")
+                .current_dir(&f.repo)
+                .args(["worktree", "remove", "--force"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(!git.status.success(), "{git:?}");
+        } else {
+            // Git deletes the files of the folder, then the registration.
+            std::fs::remove_dir_all(named_registration(path)).unwrap();
+            if left == Left::NoGit {
+                std::fs::remove_file(path.join(".git")).unwrap();
+            }
+        }
+        assert!(path.join("tmp/gomod/m/f").is_file());
+        assert!(!git_lists(f, path));
+    }
+    /// The `leftover` of the folder `dir` as it is on disk: each entry by name,
+    /// a folder before what it holds. Git stops at the first entry that it
+    /// cannot delete, and which other entries it deleted before depends on the
+    /// order in which the file system lists them.
+    fn on_disk(dir: &Path) -> serde_json::Value {
+        fn walk(dir: &Path, relative: &Path, paths: &mut Vec<String>) {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            for name in names {
+                let child = relative.join(&name);
+                let folder = std::fs::symlink_metadata(dir.join(&name)).unwrap().is_dir();
+                let mut shown = child.to_string_lossy().into_owned();
+                if folder {
+                    shown.push('/');
+                }
+                paths.push(shown);
+                if folder {
+                    walk(&dir.join(&name), &child, paths);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(dir, Path::new(""), &mut paths);
+        assert!(paths.len() <= 10, "{paths:?}");
+        serde_json::json!({"count": paths.len(), "paths": paths})
+    }
+    /// The options of each path of removal: the Linux inspection, and the
+    /// path of simple.rs (`--discard`, and on macOS each removal).
+    const PATHS: &[&[&str]] = &[&[], &["--discard"]];
+    fn fixture() -> ManagedFixture {
+        #[cfg(target_os = "macos")]
+        let f = ManagedFixture::recovery("sha1", "2");
+        #[cfg(not(target_os = "macos"))]
+        let f = ManagedFixture::new("sha1", "2");
+        f
+    }
+    /// The same command completes a removal that Git stopped half way, with
+    /// the `.git` file of the deleted registration left or gone: the preview
+    /// lists the rest in `leftover`, `.git` as each other entry, and the
+    /// confirmed removal deletes it and records the removal.
+    #[test]
+    fn a_removal_that_git_stopped_half_way_completes() {
+        for options in PATHS {
+            for left in LEFT {
+                let case = format!("{options:?} {left:?}");
+                let f = fixture();
+                json(invoke(&f, &["finish", "inspection"], None));
+                stopped_half_way(&f, options, left);
+                let path = f.allocation.destination.clone();
+                let mut preview = vec!["remove", "inspection"];
+                preview.extend(*options);
+                let shown = json(invoke(&f, &preview, None));
+                assert_eq!(shown["outcome"], "preview", "{case}: {shown}");
+                assert_eq!(shown["charge_retained"], true);
+                let leftover = on_disk(&path);
+                let paths = leftover["paths"].as_array().unwrap();
+                assert!(paths.contains(&"tmp/gomod/m/f".into()), "{leftover}");
+                match left {
+                    Left::GitFile => assert_eq!(paths[0], ".git", "{case}: {leftover}"),
+                    Left::NoGit => assert!(!paths.contains(&".git".into()), "{case}"),
+                    Left::ByGit => {}
+                }
+                assert_eq!(shown["leftover"], leftover, "{case}: {shown}");
+                assert!(shown["next_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Git stopped half way"));
+                assert!(path.join("tmp/gomod/m/f").is_file());
+                assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+                let mut confirmed = preview.clone();
+                confirmed.push("--confirm-stopped");
+                let removed = json(invoke(&f, &confirmed, None));
+                assert_eq!(removed["outcome"], "removed", "{case}: {removed}");
+                assert_eq!(removed["leftover"], leftover);
+                assert_eq!(removed["made_writable"], 1, "{case}: {removed}");
+                assert!(!path.exists(), "{case}");
+                assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+                assert_eq!(status_of(&f, "inspection")["state"], "retired");
+            }
+        }
+    }
+    /// Each folder at the path, its files, the store and its events: what a
+    /// refusal leaves as it was.
+    fn kept(f: &ManagedFixture) -> (BTreeMap<PathBuf, Vec<u8>>, serde_json::Value) {
+        let mut files = tree(&f.root);
+        files.extend(tree(&f.repo));
+        let status = json(invoke(f, &["status", "--json"], None));
+        let events = json(invoke(f, &["events", "--json", "--limit", "1000"], None));
+        (
+            files,
+            serde_json::json!([status["checkouts"], events["last"]]),
+        )
+    }
+    /// Each of `commands` refuses with `not_checkout` for the folder at the
+    /// destination of `f`, because of the check `failed`, and `keep` and each
+    /// other file stay.
+    #[track_caller]
+    fn refuses_leftover(
+        f: &ManagedFixture,
+        commands: &[&[&str]],
+        keep: &Path,
+        failed: &str,
+        case: &str,
+    ) {
+        let before = kept(f);
+        for args in commands {
+            let refused = refusal(invoke(f, args, None));
+            assert_eq!(
+                refused["reason_code"], "not_checkout",
+                "{case} {args:?}: {refused}"
+            );
+            assert!(
+                refused["reason"].as_str().unwrap().contains(&format!(
+                    "the folder {} is not the checkout of this store ({failed})",
+                    f.allocation.destination.display()
+                )),
+                "{case} {args:?}: {refused}"
+            );
+        }
+        assert!(before == kept(f), "{case}: a file or the store changed");
+        assert!(keep.is_file(), "{case}");
+    }
+    /// A folder where Git stopped half way that is not the folder that the
+    /// start made (another inode), or whose `.git` is not the file of the
+    /// registration that Git deleted, refuses and stays: a `.git` folder, a
+    /// `.git` link to such a file, a `.git` file that names a folder outside
+    /// the common Git folder, and one whose registration is there.
+    #[test]
+    fn a_new_folder_where_git_stopped_half_way_refuses() {
+        let cases = [
+            (
+                "another inode",
+                "its device or inode is not that of the folder that the start made",
+            ),
+            (".git folder", "its .git is not a regular file"),
+            (".git link", "its .git is not a regular file"),
+            (
+                ".git outside",
+                "its .git names no folder directly below the worktrees folder of the common Git folder",
+            ),
+            (
+                "registration there",
+                "its .git names a Git registration that is still there",
+            ),
+        ];
+        for options in PATHS {
+            for (case, failed) in cases {
+                let f = fixture();
+                json(invoke(&f, &["finish", "inspection"], None));
+                stopped_half_way(&f, options, Left::GitFile);
+                let path = f.allocation.destination.clone();
+                let dot_git = path.join(".git");
+                let registration = named_registration(&path);
+                match case {
+                    "another inode" => {
+                        let away = f.temp.path().join("away");
+                        std::fs::rename(&path, &away).unwrap();
+                        std::fs::create_dir(&path).unwrap();
+                        chmod(&away.join("tmp/gomod/m"), 0o755);
+                    }
+                    ".git folder" => {
+                        std::fs::remove_file(&dot_git).unwrap();
+                        std::fs::create_dir(&dot_git).unwrap();
+                    }
+                    ".git link" => {
+                        let file = f.temp.path().join("dot-git");
+                        std::fs::rename(&dot_git, &file).unwrap();
+                        std::os::unix::fs::symlink(&file, &dot_git).unwrap();
+                    }
+                    ".git outside" => {
+                        let outside = f
+                            .temp
+                            .path()
+                            .join("other.git/worktrees")
+                            .join(registration.file_name().unwrap());
+                        std::fs::write(&dot_git, format!("gitdir: {}\n", outside.display()))
+                            .unwrap();
+                    }
+                    _ => std::fs::create_dir_all(&registration).unwrap(),
+                }
+                std::fs::write(path.join("notes"), "work\n").unwrap();
+                let mut preview = vec!["remove", "inspection"];
+                preview.extend(*options);
+                let mut confirmed = preview.clone();
+                confirmed.push("--confirm-stopped");
+                refuses_leftover(
+                    &f,
+                    &[&preview, &confirmed],
+                    &path.join("notes"),
+                    failed,
+                    &format!("{options:?} {case}"),
+                );
+                assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+                if case != "another inode" {
+                    chmod(&path.join("tmp/gomod/m"), 0o755);
+                }
+            }
+        }
+    }
+    /// A removed checkout whose folder is on disk again: the preview lists
+    /// the folder in `leftover`, and the confirmed removal deletes it; the
+    /// charge, the history and the events do not change.
+    #[test]
+    fn the_folder_of_a_removed_checkout_on_disk_again_is_deleted() {
+        for options in PATHS {
+            let f = fixture();
+            json(invoke(&f, &["finish", "inspection"], None));
+            let mut confirmed = vec!["remove", "inspection", "--confirm-stopped"];
+            confirmed.extend(*options);
+            assert_eq!(json(invoke(&f, &confirmed, None))["outcome"], "removed");
+            let path = f.allocation.destination.clone();
+            std::fs::create_dir_all(path.join("tmp")).unwrap();
+            std::fs::write(path.join("tmp/x"), "x").unwrap();
+            chmod(&path.join("tmp"), 0o555);
+            let (_, before) = kept(&f);
+            let mut preview = vec!["remove", "inspection"];
+            preview.extend(*options);
+            let shown = json(invoke(&f, &preview, None));
+            assert_eq!(shown["outcome"], "preview", "{options:?}: {shown}");
+            assert_eq!(shown["charge_retained"], false);
+            let leftover = serde_json::json!({"count": 2, "paths": ["tmp/", "tmp/x"]});
+            assert_eq!(shown["leftover"], leftover, "{options:?}: {shown}");
+            assert!(path.join("tmp/x").is_file());
+            let removed = json(invoke(&f, &confirmed, None));
+            assert_eq!(removed["outcome"], "removed", "{options:?}: {removed}");
+            assert_eq!(removed["charge_retained"], false);
+            assert_eq!(removed["leftover"], leftover);
+            assert_eq!(removed["made_writable"], 1, "{options:?}: {removed}");
+            assert!(!path.exists(), "{options:?}");
+            assert_eq!(kept(&f).1, before, "{options:?}");
+            assert_eq!(status_of(&f, "inspection")["state"], "retired");
+            assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+        }
+    }
+    /// Each other folder at the path of a removed checkout refuses with
+    /// `not_checkout` and stays: one with a `.git` file, even one that names
+    /// a registration that is gone, one whose parent is not the folder of the
+    /// record, and a link to a folder.
+    #[test]
+    fn another_folder_at_the_path_of_a_removed_checkout_refuses() {
+        for (case, failed) in [
+            (".git file", "it has a .git entry"),
+            (
+                "parent replaced",
+                "its parent is not the folder of the removal record",
+            ),
+            ("link", "it is not a folder"),
+        ] {
+            let f = fixture();
+            json(invoke(&f, &["finish", "inspection"], None));
+            let confirmed: &[&str] = &["remove", "inspection", "--confirm-stopped"];
+            assert_eq!(json(invoke(&f, confirmed, None))["outcome"], "removed");
+            let path = f.allocation.destination.clone();
+            let parent = path.parent().unwrap();
+            let keep = match case {
+                ".git file" => {
+                    std::fs::create_dir(&path).unwrap();
+                    let common = &f.allocation.identity.as_ref().unwrap().common_git_dir;
+                    let gone = common.join("worktrees/gone");
+                    std::fs::write(path.join(".git"), format!("gitdir: {}\n", gone.display()))
+                        .unwrap();
+                    path.join("notes")
+                }
+                "parent replaced" => {
+                    std::fs::rename(parent, f.temp.path().join("parent")).unwrap();
+                    std::fs::create_dir_all(&path).unwrap();
+                    path.join("notes")
+                }
+                _ => {
+                    let elsewhere = f.temp.path().join("elsewhere");
+                    std::fs::create_dir(&elsewhere).unwrap();
+                    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+                    elsewhere.join("notes")
+                }
+            };
+            std::fs::write(&keep, "work\n").unwrap();
+            refuses_leftover(
+                &f,
+                &[&["remove", "inspection"], confirmed],
+                &keep,
+                failed,
+                case,
+            );
+        }
     }
     #[test]
     fn sha256_local_history_is_preserved() {

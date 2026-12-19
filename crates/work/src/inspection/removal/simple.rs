@@ -6,6 +6,8 @@
 //! With `--delete-ignored` on Linux the caller says that ignored files are not
 //! work: removal takes this path, checks the private Git folder as the Linux
 //! inspection does, and lists the commits that only the private reflog names.
+//! A removal that Git stopped half way, and a removed checkout whose folder is
+//! on disk again, go to `leftover`.
 use super::*;
 use crate::removal_journal::{Discarded, Listed};
 
@@ -566,7 +568,7 @@ pub(super) fn preserve_head(
     }
     Ok(())
 }
-fn registered(invocation: &Invocation, a: &Allocation) -> Result<bool> {
+pub(super) fn registered(invocation: &Invocation, a: &Allocation) -> Result<bool> {
     let common = identity(a)?
         .common_git_dir
         .to_str()
@@ -638,6 +640,39 @@ pub(super) fn remove(
         ));
     }
     Ok(())
+}
+/// Records the removal of an interrupted one whose folder and registration
+/// are gone, as Git would have, and deletes the branch when it was asked.
+pub(super) fn reconcile(
+    invocation: &Invocation,
+    store: &mut Store,
+    guard: &crate::checkout_guard::CheckoutGuard,
+    a: &Allocation,
+    h: &journal::History,
+) -> Result<Option<BranchResult>> {
+    let mut b = Budget::with_git(invocation);
+    publish(
+        store,
+        guard,
+        a,
+        h.operation,
+        &h.record,
+        "native_succeeded",
+        None,
+        &mut b,
+    )?;
+    let branch = delete_branch(invocation, a, &h.record, true)?;
+    publish(
+        store,
+        guard,
+        a,
+        h.operation,
+        &h.record,
+        "removed",
+        None,
+        &mut b,
+    )?;
+    Ok(branch)
 }
 pub(crate) fn command(
     invocation: &Invocation,
@@ -723,29 +758,21 @@ pub(crate) fn command(
                 }
                 checked(common.revalidate(&store))?;
                 checked(guard.revalidate(&store))?;
-                let mut b = Budget::with_git(invocation);
-                publish(
-                    &mut store,
-                    &guard,
-                    a,
-                    h.operation,
-                    &h.record,
-                    "native_succeeded",
-                    None,
-                    &mut b,
-                )?;
-                let branch = self::delete_branch(invocation, a, &h.record, true)?;
-                publish(
-                    &mut store,
-                    &guard,
-                    a,
-                    h.operation,
-                    &h.record,
-                    "removed",
-                    None,
-                    &mut b,
-                )?;
+                let branch = reconcile(invocation, &mut store, &guard, a, &h)?;
                 return Ok(removed(a, &h.record, branch, Observed::default()));
+            }
+            (true, false) => {
+                // Git stopped half way: it deleted the registration and left
+                // the folder, which work deletes when it is the folder of the
+                // record.
+                return leftover::half_way(
+                    invocation,
+                    (&mut store, &guard, &mut common),
+                    a,
+                    &h,
+                    confirmed,
+                    || gone(invocation, a),
+                );
             }
             (true, true) => {
                 for (given, recorded, option) in [
@@ -792,6 +819,9 @@ pub(crate) fn command(
                 return Err("checkout directory and Git registration disagree after an interrupted removal; capacity held; correct it by hand".into());
             }
         },
+        Some(h) if h.phase == "removed" && present(a)? => {
+            return leftover::retired(invocation, a, &h.record, confirmed);
+        }
         Some(h) => {
             gone(invocation, a)?;
             checked(common.revalidate(&store))?;

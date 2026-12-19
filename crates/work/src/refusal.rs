@@ -217,6 +217,18 @@ mod tests {
                 "not_checkout",
                 false,
             ),
+            (
+                "the folder /w/x is not the checkout of this store (its parent is not the \
+                 folder of the removal record); work deletes nothing in it",
+                "not_checkout",
+                false,
+            ),
+            (
+                "the folder /w/x is not the checkout of this store (it holds /w/x/m, a folder \
+                 on another device or a mount point); work deletes nothing in it; capacity held",
+                "not_checkout",
+                false,
+            ),
             ("remove held: lifecycle context changed", "changed", true),
             ("remove held: something new", "held", false),
         ] {
