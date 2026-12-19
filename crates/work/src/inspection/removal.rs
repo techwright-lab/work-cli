@@ -1389,6 +1389,183 @@ mod tests {
         let again = json(invoke(&f, &["remove", "held", "--confirm-stopped"], None));
         assert_eq!(again["outcome"], "released");
     }
+    fn held_fixture() -> ManagedFixture {
+        #[cfg(target_os = "macos")]
+        return ManagedFixture::recovery("sha1", "2");
+        #[cfg(not(target_os = "macos"))]
+        ManagedFixture::new("sha1", "2")
+    }
+    /// A start held before `git worktree add`: the source repository moved at
+    /// its intent, so Git never ran and the folder was never made.
+    fn held_before_add(f: &ManagedFixture, task: &str) -> std::path::PathBuf {
+        let (config, request) = start_of(f, task);
+        let held = crate::allocate::start_observed(&config, request, |at| {
+            if at == "intent" {
+                crate::inspection::fixture::git(
+                    &f.repo,
+                    &["commit", "--allow-empty", "-m", "moved"].map(std::ffi::OsStr::new),
+                );
+            }
+        });
+        assert!(held.is_err(), "{held:?}");
+        let row = status_of(f, task);
+        assert_eq!(row["state"], "held");
+        std::path::PathBuf::from(row["path"].as_str().unwrap())
+    }
+    fn charged(f: &ManagedFixture) -> u64 {
+        json(invoke(f, &["status", "--json"], None))["charged"]
+            .as_u64()
+            .unwrap()
+    }
+    /// The empty folder of a held start, which Git does not list, is removed
+    /// with rmdir and the start is released; a folder with a file keeps the
+    /// refusal of before, and the file.
+    #[test]
+    fn a_held_start_whose_folder_is_empty_is_released() {
+        let f = held_fixture();
+        let path = held_before_add(&f, "empty");
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        assert!(!git_lists(&f, &path));
+        let before = charged(&f);
+
+        std::fs::write(path.join("notes"), "work\n").unwrap();
+        for args in [
+            &["remove", "empty"][..],
+            &["remove", "empty", "--confirm-stopped"],
+        ] {
+            let refused = refusal(invoke(&f, args, None));
+            assert_eq!(
+                refused["reason_code"], "not_checkout",
+                "{args:?}: {refused}"
+            );
+        }
+        assert_eq!(std::fs::read(path.join("notes")).unwrap(), b"work\n");
+        assert_eq!(charged(&f), before);
+        std::fs::remove_file(path.join("notes")).unwrap();
+
+        let preview = json(invoke(&f, &["remove", "empty"], None));
+        assert_eq!(preview["outcome"], "preview");
+        assert_eq!(preview["charge_retained"], true);
+        assert!(
+            preview["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("its folder is empty and Git does not list it"),
+            "{preview}"
+        );
+        assert!(path.is_dir());
+        assert_eq!(charged(&f), before);
+        let released = json(invoke(&f, &["remove", "empty", "--confirm-stopped"], None));
+        assert_eq!(released["outcome"], "released", "{released}");
+        assert_eq!(released["charge_retained"], false);
+        assert!(!path.exists());
+        assert_eq!(charged(&f), before - 1);
+        assert_eq!(status_of(&f, "empty")["state"], "retired");
+        let again = json(invoke(&f, &["remove", "empty", "--confirm-stopped"], None));
+        assert_eq!(again["outcome"], "released");
+    }
+    fn branch_tip(f: &ManagedFixture, branch: &str) -> Option<String> {
+        let found = Command::new("git")
+            .current_dir(&f.repo)
+            .args([
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .unwrap();
+        found
+            .status
+            .success()
+            .then(|| String::from_utf8(found.stdout).unwrap().trim().to_owned())
+    }
+    /// --delete-branch applies to a held start at the base commit: the branch
+    /// goes when a remote-tracking ref holds the base commit, and stays with
+    /// its reason when none does.
+    #[test]
+    fn delete_branch_applies_to_a_held_start() {
+        let f = held_fixture();
+        f.git(&["update-ref", "refs/remotes/origin/main", "HEAD"].map(std::ffi::OsStr::new));
+        let on_remote = held_start(&f, "pushed");
+        let base = branch_tip(&f, "pushed").unwrap();
+        // The base of the next start, the commit that moved, is on no
+        // remote-tracking ref.
+        let local = held_start(&f, "local");
+        let local_base = branch_tip(&f, "local").unwrap();
+        assert_ne!(base, local_base);
+        let before = charged(&f);
+
+        let preview = json(invoke(&f, &["remove", "pushed", "--delete-branch"], None));
+        assert_eq!(preview["outcome"], "preview");
+        assert!(preview.get("branch").is_none(), "{preview}");
+        assert_eq!(branch_tip(&f, "pushed").as_deref(), Some(base.as_str()));
+        let released = json(invoke(
+            &f,
+            &["remove", "pushed", "--confirm-stopped", "--delete-branch"],
+            None,
+        ));
+        assert_eq!(released["outcome"], "released", "{released}");
+        assert_eq!(
+            released["branch"],
+            serde_json::json!({"name": "pushed", "deleted": true})
+        );
+        assert!(!on_remote.exists());
+        assert_eq!(branch_tip(&f, "pushed"), None);
+        assert_eq!(charged(&f), before - 1);
+
+        let released = json(invoke(
+            &f,
+            &["remove", "local", "--confirm-stopped", "--delete-branch"],
+            None,
+        ));
+        assert_eq!(released["outcome"], "released", "{released}");
+        assert_eq!(released["branch"]["name"], "local");
+        assert_eq!(released["branch"]["deleted"], false);
+        assert!(released["branch"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no remote-tracking ref holds; the branch stays"));
+        assert!(!local.exists());
+        assert_eq!(
+            branch_tip(&f, "local").as_deref(),
+            Some(local_base.as_str())
+        );
+        assert_eq!(charged(&f), before - 2);
+    }
+    /// --discard and --no-preserve do not apply to a held start: each refuses,
+    /// and the folder and the charge stay.
+    #[test]
+    fn discard_and_no_preserve_refuse_a_held_start() {
+        let f = held_fixture();
+        let path = held_start(&f, "held");
+        let before = charged(&f);
+        for args in [
+            &["remove", "held", "--discard"][..],
+            &["remove", "held", "--confirm-stopped", "--discard"],
+            &["remove", "held", "--no-preserve"],
+            &["remove", "held", "--confirm-stopped", "--no-preserve"],
+            &[
+                "remove",
+                "held",
+                "--confirm-stopped",
+                "--no-preserve",
+                "--delete-branch",
+            ],
+        ] {
+            let refused = invoke(&f, args, None);
+            assert!(!refused.status.success(), "{args:?}: {refused:?}");
+            assert!(
+                String::from_utf8_lossy(&refused.stderr)
+                    .contains("--discard and --no-preserve do not apply to a held start"),
+                "{args:?}: {refused:?}"
+            );
+        }
+        assert!(path.join(".git").is_file());
+        assert_eq!(charged(&f), before);
+        assert_eq!(status_of(&f, "held")["state"], "held");
+    }
     /// The JSON line of a refusal.
     #[track_caller]
     fn refusal(output: Output) -> serde_json::Value {
