@@ -2089,6 +2089,35 @@ mod tests {
         assert!(!path.join(".git").exists());
         assert!(!git_lists(f, path));
     }
+    /// The `leftover` of the folder `dir` as it is on disk: each entry by name,
+    /// a folder before what it holds. Git stops at the first entry that it
+    /// cannot delete, and which other entries it deleted before depends on the
+    /// order in which the file system lists them.
+    fn on_disk(dir: &Path) -> serde_json::Value {
+        fn walk(dir: &Path, relative: &Path, paths: &mut Vec<String>) {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            for name in names {
+                let child = relative.join(&name);
+                let folder = std::fs::symlink_metadata(dir.join(&name)).unwrap().is_dir();
+                let mut shown = child.to_string_lossy().into_owned();
+                if folder {
+                    shown.push('/');
+                }
+                paths.push(shown);
+                if folder {
+                    walk(&dir.join(&name), &child, paths);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(dir, Path::new(""), &mut paths);
+        assert!(paths.len() <= 10, "{paths:?}");
+        serde_json::json!({"count": paths.len(), "paths": paths})
+    }
     /// The options of each path of removal: the Linux inspection, and the
     /// path of simple.rs (`--discard`, and on macOS each removal).
     const PATHS: &[&[&str]] = &[&[], &["--discard"]];
@@ -2114,10 +2143,14 @@ mod tests {
             let shown = json(invoke(&f, &preview, None));
             assert_eq!(shown["outcome"], "preview", "{options:?}: {shown}");
             assert_eq!(shown["charge_retained"], true);
-            let leftover = serde_json::json!({
-                "count": 4,
-                "paths": ["tmp/", "tmp/gomod/", "tmp/gomod/m/", "tmp/gomod/m/f"],
-            });
+            let leftover = on_disk(&path);
+            assert!(
+                leftover["paths"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"tmp/gomod/m/f".into()),
+                "{leftover}"
+            );
             assert_eq!(shown["leftover"], leftover, "{options:?}: {shown}");
             assert!(shown["next_action"]
                 .as_str()
