@@ -295,9 +295,11 @@ can start again. With `--delete-branch`, the branch goes after the folder and
 the registration, before the charge ends, with the rule of a removal: Work
 deletes it only when a preserved commit or a remote-tracking ref holds its tip.
 A failed start leaves its branch at the base commit, so it goes when a
-remote-tracking ref holds the base commit; otherwise it stays. The report shows
-`branch` with `name`, `deleted` and, when the branch stays, `reason`. `--discard`
-and `--no-preserve` do not apply to a held start.
+remote-tracking ref holds the base commit; otherwise it stays. A branch that
+another worktree has checked out stays too: a `--reuse-branch` start of such a
+branch fails at `git worktree add` and holds. The report shows `branch` with
+`name`, `deleted` and, when the branch stays, `reason`. `--discard` and
+`--no-preserve` do not apply to a held start.
 
 A checkout that was ready, and that a later start or finish could not observe,
 is `held` too. A caller or a writer can have used it, so its preview shows what

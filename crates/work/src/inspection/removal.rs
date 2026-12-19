@@ -1534,6 +1534,54 @@ mod tests {
         );
         assert_eq!(charged(&f), before - 2);
     }
+    /// A --reuse-branch start of a branch that another worktree has checked
+    /// out fails at `git worktree add` and holds. --delete-branch on its
+    /// release keeps the branch, even when a remote-tracking ref holds its
+    /// tip, and the other worktree stays on it.
+    #[test]
+    fn delete_branch_keeps_a_branch_that_another_worktree_has_checked_out() {
+        let f = held_fixture();
+        f.git(&["update-ref", "refs/remotes/origin/main", "HEAD"].map(std::ffi::OsStr::new));
+        let mine = f.temp.path().join("mine");
+        crate::inspection::fixture::git(
+            &f.repo,
+            &[
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "-b".as_ref(),
+                "feat".as_ref(),
+                mine.as_os_str(),
+            ],
+        );
+        let tip = branch_tip(&f, "feat").unwrap();
+        let (config, mut request) = start_of(&f, "feat");
+        request.reuse_branch = true;
+        let held = crate::allocate::start(&config, request);
+        assert!(held.is_err(), "{held:?}");
+        assert_eq!(status_of(&f, "feat")["state"], "held");
+        let before = charged(&f);
+
+        let released = json(invoke(
+            &f,
+            &["remove", "feat", "--confirm-stopped", "--delete-branch"],
+            None,
+        ));
+        assert_eq!(released["outcome"], "released", "{released}");
+        assert_eq!(released["branch"]["name"], "feat");
+        assert_eq!(released["branch"]["deleted"], false);
+        assert_eq!(
+            released["branch"]["reason"],
+            "another worktree has the branch checked out; the branch stays"
+        );
+        assert_eq!(branch_tip(&f, "feat").as_deref(), Some(tip.as_str()));
+        let head = Command::new("git")
+            .current_dir(&mine)
+            .args(["rev-parse", "--symbolic-full-name", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(head.stdout, b"refs/heads/feat\n", "{head:?}");
+        assert_eq!(charged(&f), before - 1);
+    }
     /// --discard and --no-preserve do not apply to a held start: each refuses,
     /// and the folder and the charge stay.
     #[test]

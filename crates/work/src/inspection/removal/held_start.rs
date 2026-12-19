@@ -17,7 +17,8 @@
 //! allocation record and its events stay.
 //!
 //! With `--delete-branch`, the branch of the held checkout goes after the
-//! release with the rule of `simple::delete_branch`.
+//! release with the rule of `simple::delete_branch`; a branch that another
+//! worktree has checked out stays (see `checked_out`).
 use super::*;
 use crate::allocate::Allocation;
 
@@ -311,9 +312,15 @@ pub(super) fn command(
         return Err("--discard and --no-preserve do not apply to a held start: Work deletes no work of it; capacity held".into());
     }
     // With --delete-branch: the branch of the held checkout, with the rule of
-    // `simple::delete_branch`; with `delete` false, only report.
+    // `simple::delete_branch`, unless another worktree has it checked out;
+    // with `delete` false, only report.
     let branch = |kept: &[String], delete: bool| -> Result<Option<BranchResult>> {
         match a.request.branch.clone().filter(|_| options.delete_branch) {
+            Some(name) if checked_out(invocation, &common, &name)? => Ok(Some(BranchResult {
+                name,
+                deleted: false,
+                reason: Some(BRANCH_CHECKED_OUT),
+            })),
             Some(name) => simple::branch_in(invocation, &common, name, kept, delete).map(Some),
             None => Ok(None),
         }
@@ -453,6 +460,23 @@ pub(super) fn command(
     ))?;
     commit(tx)?;
     Ok(released(&a, kept, branch, made_writable))
+}
+const BRANCH_CHECKED_OUT: &str = "another worktree has the branch checked out; the branch stays";
+/// Whether a worktree of the repository of the common Git directory `common`
+/// has the branch `name` checked out. When the release asks, the folder and
+/// the registration of the held checkout are gone, so this is another
+/// worktree: a `--reuse-branch` start of its branch fails at `git worktree add`.
+fn checked_out(invocation: &crate::git::GitInvocation, common: &str, name: &str) -> Result<bool> {
+    let listing = simple::success(
+        invocation,
+        None,
+        "git worktree list",
+        &["--git-dir", common, "worktree", "list", "--porcelain", "-z"],
+    )?;
+    let target = format!("branch refs/heads/{name}");
+    Ok(listing
+        .split(|c| *c == 0)
+        .any(|field| field == target.as_bytes()))
 }
 /// The report of a release: `kept` are the preserved commits.
 fn released(
