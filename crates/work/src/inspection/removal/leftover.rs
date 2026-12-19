@@ -123,7 +123,7 @@ fn left_by_git(
     stat: &rfs::Stat,
     common: &Path,
 ) -> std::io::Result<Option<&'static str>> {
-    use std::{io::Read, os::unix::fs::MetadataExt};
+    use std::io::Read;
     const NOT_A_FILE: Option<&str> = Some("its .git is not a regular file");
     const NOT_ONE_LINE: Option<&str> = Some("its .git is not one line gitdir: PATH");
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -132,14 +132,18 @@ fn left_by_git(
     let flags =
         rfs::OFlags::RDONLY | rfs::OFlags::NOFOLLOW | rfs::OFlags::NONBLOCK | rfs::OFlags::CLOEXEC;
     let file = match rfs::openat(folder, c".git", flags, Mode::empty()) {
-        Ok(file) => std::fs::File::from(file),
+        Ok(file) => file,
         Err(rustix::io::Errno::LOOP) => return Ok(NOT_A_FILE),
         Err(e) => return Err(e.into()),
     };
-    let opened = file.metadata()?;
-    if !opened.is_file() || (opened.dev(), opened.ino()) != (stat.st_dev, stat.st_ino) {
+    // rustix's Stat on both sides: its fields have the types of the system.
+    let opened = rfs::fstat(&file)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino)
+    {
         return Ok(NOT_A_FILE);
     }
+    let file = std::fs::File::from(file);
     // One line of a path, as `retirement` reads the `.git` of a checkout.
     let longest = crate::quarantine_journal::MAX_PATH_BYTES + b"gitdir: \n".len();
     let mut bytes = Vec::new();
