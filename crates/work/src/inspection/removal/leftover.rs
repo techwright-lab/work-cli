@@ -5,16 +5,25 @@
 //! - **Half way.** The record has the intent, Git does not list the folder,
 //!   and the folder is there: `git worktree remove` deleted the registration
 //!   and stopped. When the device and inode of the folder are those of the
-//!   record's checkout identity, it is the folder that the start made and Git
-//!   began to delete. Git deletes the entries in the order of the file system,
-//!   so its `.git` file can stay: a regular file of one line `gitdir: PATH`
-//!   whose PATH is directly below the folder `worktrees` of the common Git
-//!   folder and is gone is part of the leftover; each other `.git` refuses.
+//!   record's checkout identity, and the folder was made before the task was
+//!   finished, it is the folder that the start made and Git began to delete.
+//!   Git deletes the entries in the order of the file system, so its `.git`
+//!   file can stay: a regular file of one line `gitdir: PATH` whose PATH is
+//!   directly below the folder `worktrees` of the common Git folder and is
+//!   gone is part of the leftover; each other `.git` refuses.
 //! - **A retired checkout.** A writer made the folder again after the removal.
-//!   When its parent is the folder of the removal record (device and inode),
-//!   it is a folder on the device of that parent and no mount point, has no
-//!   `.git` entry, and Git does not list it, it is that folder and nothing
-//!   else.
+//!   When its parent is the folder of the removal record (device and inode,
+//!   made before the removal began), it is a folder on the device of that
+//!   parent and no mount point, has no `.git` entry, and Git does not list it,
+//!   it is that folder and nothing else.
+//!
+//! A file system can give the inode of a deleted folder to a new folder at
+//! the same path, so a device and an inode alone do not name a folder. Its
+//! birth time does: the file system sets it when it makes the folder, and no
+//! call changes it on Linux; on macOS it can move back, but APFS gives no
+//! inode number twice. The folder of the checkout was made before the finish,
+//! and the parent of the record before the removal began: the time of each is
+//! in its operation, a UUIDv7 that work made then (see `made_before`).
 //!
 //! The preview lists what the folder holds in `leftover`; with
 //! `--confirm-stopped` work deletes it: it walks the folder from the open
@@ -27,6 +36,7 @@ use rustix::fs::{self as rfs, AtFlags, FileType, Mode};
 use std::{
     ffi::{CStr, CString},
     os::fd::OwnedFd,
+    time::{Duration, SystemTime},
 };
 
 const SHOWN_PATHS: usize = 10;
@@ -39,15 +49,16 @@ pub(crate) struct Leftover {
     pub paths: Vec<String>,
 }
 
-/// Which folder the destination must be.
+/// Which folder the destination must be, for the removal of the history.
 #[derive(Clone, Copy)]
 pub(super) enum Case<'a> {
     /// The removal that Git stopped half way: the folder of the checkout
-    /// identity of the record, with the `.git` file that Git left or none.
-    HalfWay,
+    /// identity of the record, made before the task was finished, with the
+    /// `.git` file that Git left or none.
+    HalfWay(&'a journal::History),
     /// A retired checkout: a new folder whose parent is that of the removal
-    /// record.
-    Retired(&'a Record),
+    /// record, made before the removal began.
+    Retired(&'a journal::History),
 }
 
 /// The folder at the destination after its check: open, with its open parent.
@@ -84,6 +95,33 @@ fn mount_root(fd: &OwnedFd) -> rustix::io::Result<bool> {
 #[cfg(not(target_os = "linux"))]
 fn mount_root(_fd: &OwnedFd) -> rustix::io::Result<bool> {
     Ok(false)
+}
+
+/// The time of the UUIDv7 `operation`: when work made it.
+fn time_of(operation: Uuid) -> Result<SystemTime> {
+    let (seconds, nanos) = operation
+        .get_timestamp()
+        .ok_or("the operation of the record is not a UUIDv7")?
+        .to_unix();
+    Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
+}
+
+/// Whether the open folder `fd` was made before `time`: `None` when its birth
+/// time is before `time`. Else the check that it fails: `after` when it was
+/// made at `time` or later, `unknown` when its file system gives no birth
+/// time (then work cannot tell it from a new folder).
+fn made_before(
+    fd: &OwnedFd,
+    time: SystemTime,
+    after: &'static str,
+    unknown: &'static str,
+) -> std::io::Result<Option<&'static str>> {
+    match std::fs::File::from(fd.try_clone()?).metadata()?.created() {
+        Ok(born) if born < time => Ok(None),
+        Ok(_) => Ok(Some(after)),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(Some(unknown)),
+        Err(e) => Err(e),
+    }
 }
 
 fn suffix(held: bool) -> &'static str {
@@ -171,7 +209,7 @@ fn left_by_git(
 
 /// Opens and checks the folder at the destination of `a` for `case`.
 pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> Result<Found> {
-    let held = matches!(case, Case::HalfWay);
+    let held = matches!(case, Case::HalfWay(_));
     let refuse = |failed: &str| refused(&a.destination, held, failed);
     let path = a.destination.clone();
     let parent_path = path.parent().ok_or("missing parent")?;
@@ -191,9 +229,20 @@ pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> R
             )
         })?;
     let parent_id = dev_ino(&parent).map_err(|e| cannot(parent_path, "read", e, held))?;
-    if let Case::Retired(record) = case {
-        if parent_id != record.parent {
+    if let Case::Retired(h) = case {
+        if parent_id != h.record.parent {
             return Err(refuse("its parent is not the folder of the removal record"));
+        }
+        // The record read the parent before work made the operation.
+        if let Some(failed) = made_before(
+            &parent,
+            time_of(h.operation)?,
+            "its parent was made after the removal began, so it is not the folder of the removal record",
+            "the file system of its parent gives no birth time, so work cannot tell the parent from a new folder with the inode of the folder of the removal record",
+        )
+        .map_err(|e| cannot(parent_path, "read", e, held))?
+        {
+            return Err(refuse(failed));
         }
     }
     let folder = match rfs::openat(&parent, name.as_c_str(), writable::FOLDER, Mode::empty()) {
@@ -212,12 +261,25 @@ pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> R
     };
     let (device, inode) = dev_ino(&folder).map_err(|e| cannot(&path, "read", e, held))?;
     match case {
-        Case::HalfWay => {
+        Case::HalfWay(h) => {
             let recorded = &identity(a)?.directory;
             if (device, inode) != (recorded.device, recorded.inode) {
                 return Err(refuse(
                     "its device or inode is not that of the folder that the start made",
                 ));
+            }
+            // The start made the folder before the task was finished.
+            let finished = Uuid::parse_str(&h.record.finish_operation)
+                .map_err(|_| "the finish operation of the record is not a UUID")?;
+            if let Some(failed) = made_before(
+                &folder,
+                time_of(finished)?,
+                "it was made after the task was finished, so it is not the folder that the start made",
+                "its file system gives no birth time, so work cannot tell it from a new folder with the inode of the folder that the start made",
+            )
+            .map_err(|e| cannot(&path, "read", e, held))?
+            {
+                return Err(refuse(failed));
             }
         }
         Case::Retired(_) => {
@@ -235,7 +297,7 @@ pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> R
         rfs::statat(&folder, c".git", AtFlags::SYMLINK_NOFOLLOW),
     ) {
         (_, Err(rustix::io::Errno::NOENT)) => {}
-        (Case::HalfWay, Ok(stat)) => {
+        (Case::HalfWay(_), Ok(stat)) => {
             if let Some(failed) = left_by_git(&folder, &stat, common_dir)
                 .map_err(|e| cannot(&path.join(".git"), "read", e, held))?
             {
@@ -445,7 +507,7 @@ pub(super) fn half_way(
     confirmed: bool,
     absent: impl FnOnce() -> Result<()>,
 ) -> Result<Report> {
-    let found = find(invocation, a, Case::HalfWay)?;
+    let found = find(invocation, a, Case::HalfWay(h))?;
     let roots = preserved(&h.record);
     if !confirmed {
         return Ok(Report {
@@ -475,10 +537,11 @@ pub(super) fn half_way(
 pub(super) fn retired(
     invocation: &Invocation,
     a: &Allocation,
-    record: &Record,
+    h: &journal::History,
     confirmed: bool,
 ) -> Result<Report> {
-    let found = find(invocation, a, Case::Retired(record))?;
+    let found = find(invocation, a, Case::Retired(h))?;
+    let record = &h.record;
     let roots = preserved(record);
     if !confirmed {
         return Ok(Report {
