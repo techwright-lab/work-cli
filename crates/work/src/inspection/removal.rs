@@ -1672,7 +1672,21 @@ mod tests {
         match lost {
             Lost::Gone => {
                 git(&f.root, &["init", "-q"]);
-                git(&f.root, &["commit", "-q", "--allow-empty", "-m", "home"]);
+                // No automatic maintenance: a detached one holds
+                // objects/maintenance.lock after the commit returns, and the
+                // snapshot of the root would see it come and go.
+                git(
+                    &f.root,
+                    &[
+                        "-c",
+                        "maintenance.auto=false",
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "home",
+                    ],
+                );
             }
             Lost::Other => {
                 let other = f.temp.path().join("other");
