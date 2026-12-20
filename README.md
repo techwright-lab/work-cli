@@ -382,8 +382,9 @@ two cases only, and runs no Git command in it:
 - **Git stopped half way.** The removal recorded its intent, Git no longer
   lists the folder, and the folder is there with the files that Git could not
   delete. When its device and inode are those of the folder that the start
-  made, the preview lists the rest in `leftover` (a count and the first ten
-  paths), and `--confirm-stopped` deletes it, checks its absence and records
+  made, and it was made before the task was finished, the preview lists the
+  rest in `leftover` (a count and the first ten paths), and
+  `--confirm-stopped` deletes it, checks its absence and records
   the removal, as Git would have. Git deletes the entries in the order in
   which the file system lists them, so the checkout's `.git` file can stay.
   It is part of the leftover, listed as each other entry, when it is a
@@ -392,7 +393,8 @@ two cases only, and runs no Git command in it:
   folder and is gone, because Git deleted the registration. Any other `.git`
   refuses.
 - **A removed checkout's folder is on disk again.** When the parent of the
-  destination is the folder of the removal record (device and inode), the
+  destination is the folder of the removal record (device and inode, made
+  before the removal began), the
   destination is a folder on the same device and no mount point, it has no
   `.git` entry, and Git does not list it, the preview lists it in
   `leftover`, and `--confirm-stopped` deletes it with `outcome` `removed`.
@@ -404,6 +406,14 @@ does not enter a folder on another device or a mount point. Any other folder
 at the destination, for example a new folder where Git stopped half way, a
 folder with another `.git`, or one whose parent was replaced, refuses with
 `not_checkout` and stays.
+
+A file system can give the inode of a deleted folder to a new folder at the
+same path, so Work also reads the birth time of the folder (and of the
+parent): a new folder has the time at which it was made, also with the old
+inode. Work compares it with the time of the finish (and of the removal),
+which the record holds in its operation. On a file system that gives no
+birth time (for example ext4 with 128-byte inodes), Work cannot tell them
+apart, and these two cases refuse with `not_checkout` too.
 
 ### Removal on macOS
 
