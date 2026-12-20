@@ -830,7 +830,7 @@ pub(crate) fn command(
             }
         },
         Some(h) if h.phase == "removed" && present(a)? => {
-            return leftover::retired(invocation, a, &h.record, confirmed);
+            return leftover::retired(invocation, a, &h, confirmed);
         }
         Some(h) => {
             gone(invocation, a)?;

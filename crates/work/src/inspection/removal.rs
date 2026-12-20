@@ -665,7 +665,7 @@ pub(crate) fn command(
             return simple::command(invocation, config, checkout, options);
         }
         if h.phase == "removed" && simple::present(a)? {
-            return leftover::retired(invocation, a, &h.record, confirmed);
+            return leftover::retired(invocation, a, &h, confirmed);
         }
         if h.phase == "intent" && simple::present(a)? && !simple::registered(invocation, a)? {
             // Git stopped half way: it deleted the registration and left the
@@ -1037,6 +1037,26 @@ mod tests {
     /// `boot_id` is given, another boot: what a reboot leaves behind.
     #[cfg(target_os = "linux")]
     fn record_other_device(f: &ManagedFixture, boot_id: Option<&str>) {
+        rewrite_records(
+            f,
+            |identity| {
+                if let Some(boot_id) = boot_id {
+                    identity.boot_id = boot_id.into();
+                }
+                identity.directory.device += 1;
+            },
+            |_| {},
+        );
+    }
+    /// Change the records of the finished checkout of `f`: `identity` changes
+    /// the checkout identity of its allocation, which the receipt of its finish
+    /// and each event of its removal name, and `removal` changes the record of
+    /// each event of its removal.
+    fn rewrite_records(
+        f: &ManagedFixture,
+        identity: impl FnOnce(&mut crate::identity::CheckoutIdentity),
+        removal: impl Fn(&mut Record),
+    ) {
         use sha2::Digest;
         let conn =
             rusqlite::Connection::open(f.temp.path().join("authority/store.sqlite")).unwrap();
@@ -1049,11 +1069,7 @@ mod tests {
             )
             .unwrap();
         let mut allocation: crate::allocate::Allocation = serde_json::from_str(&record).unwrap();
-        let identity = allocation.identity.as_mut().unwrap();
-        if let Some(boot_id) = boot_id {
-            identity.boot_id = boot_id.into();
-        }
-        identity.directory.device += 1;
+        identity(allocation.identity.as_mut().unwrap());
         let record = serde_json::to_string(&allocation).unwrap();
         let mut receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
         receipt["identity"] = serde_json::to_value(&allocation.identity).unwrap();
@@ -1069,6 +1085,37 @@ mod tests {
             (receipt.to_string(), &checkout),
         )
         .unwrap();
+        let events: Vec<(i64, String)> = conn
+            .prepare("SELECT sequence,payload FROM outbox WHERE json_extract(payload,'$.type')='interactive_removal' AND json_extract(payload,'$.checkout')=?1")
+            .unwrap()
+            .query_map([&checkout], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        for (sequence, payload) in events {
+            let mut event: crate::events::Event = serde_json::from_str(&payload).unwrap();
+            let crate::events::Event::InteractiveRemoval {
+                record: removed, ..
+            } = &mut event
+            else {
+                unreachable!()
+            };
+            let mut changed: Record = serde_json::from_str(removed).unwrap();
+            changed.allocation = record.clone();
+            removal(&mut changed);
+            *removed = serde_json::to_string(&changed).unwrap();
+            conn.execute(
+                "UPDATE outbox SET payload=?1 WHERE sequence=?2",
+                (crate::events::payload(&event).unwrap(), sequence),
+            )
+            .unwrap();
+        }
+    }
+    /// The device and inode of the folder `path`.
+    fn dev_ino(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
     }
     #[test]
     #[cfg(target_os = "linux")]
@@ -2561,6 +2608,46 @@ mod tests {
             }
         }
     }
+    /// The file system can give a new folder the inode of a folder that Git
+    /// deleted: a folder made again where Git removed the checkout, with the
+    /// device and inode of the folder that the start made, refuses with
+    /// `not_checkout` and stays. The records name the device and inode of the
+    /// new folder, so that the reuse is certain on each file system.
+    #[test]
+    fn a_folder_made_again_with_the_inode_of_the_checkout_refuses() {
+        for options in PATHS {
+            let case = format!("{options:?}");
+            let f = fixture();
+            json(invoke(&f, &["finish", "inspection"], None));
+            let mut preview = vec!["remove", "inspection"];
+            preview.extend(*options);
+            let mut confirmed = preview.clone();
+            confirmed.push("--confirm-stopped");
+            let stopped = invoke(&f, &confirmed, Some("after_native"));
+            assert!(!stopped.status.success(), "{case}: {stopped:?}");
+            let path = f.allocation.destination.clone();
+            assert!(!path.exists(), "{case}");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("keep"), "new work").unwrap();
+            let (device, inode) = dev_ino(&path);
+            rewrite_records(
+                &f,
+                |identity| {
+                    identity.directory.device = device;
+                    identity.directory.inode = inode;
+                },
+                |_| {},
+            );
+            refuses_leftover(
+                &f,
+                &[&preview, &confirmed],
+                &path.join("keep"),
+                "it was made after the task was finished, so it is not the folder that the start made",
+                &case,
+            );
+            assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+        }
+    }
     /// A removed checkout whose folder is on disk again: the preview lists
     /// the folder in `leftover`, and the confirmed removal deletes it; the
     /// charge, the history and the events do not change.
@@ -2599,7 +2686,9 @@ mod tests {
     /// Each other folder at the path of a removed checkout refuses with
     /// `not_checkout` and stays: one with a `.git` file, even one that names
     /// a registration that is gone, one whose parent is not the folder of the
-    /// record, and a link to a folder.
+    /// record, also when the parent made again has the device and inode of the
+    /// record (the record names them here, so that the reuse is certain), and
+    /// a link to a folder.
     #[test]
     fn another_folder_at_the_path_of_a_removed_checkout_refuses() {
         for (case, failed) in [
@@ -2607,6 +2696,10 @@ mod tests {
             (
                 "parent replaced",
                 "its parent is not the folder of the removal record",
+            ),
+            (
+                "parent made again with its inode",
+                "its parent was made after the removal began, so it is not the folder of the removal record",
             ),
             ("link", "it is not a folder"),
         ] {
@@ -2628,6 +2721,13 @@ mod tests {
                 "parent replaced" => {
                     std::fs::rename(parent, f.temp.path().join("parent")).unwrap();
                     std::fs::create_dir_all(&path).unwrap();
+                    path.join("notes")
+                }
+                "parent made again with its inode" => {
+                    std::fs::rename(parent, f.temp.path().join("parent")).unwrap();
+                    std::fs::create_dir_all(&path).unwrap();
+                    let made = dev_ino(parent);
+                    rewrite_records(&f, |_| {}, |record| record.parent = made);
                     path.join("notes")
                 }
                 _ => {
