@@ -87,6 +87,12 @@ a schema downgrade, authority repair, identity rebinding or quota release. Do no
 mix a direct installation with the optional helper's managed links without an
 explicit ownership migration.
 
+v0.4.11 keeps store schema 17. On Linux, a removal with `--delete-ignored`
+records that option in the removal history, and v0.4.10 and earlier cannot read
+that record: their `work status` then stops with "invalid store record" for the
+whole store. Roll back to an older binary only before the first
+`--delete-ignored` removal; after it, keep v0.4.11 or later.
+
 ## Install the agent skill directly from the binary
 
 After installing the v0.2.0+ executable, choose one registration command:
