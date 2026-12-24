@@ -454,7 +454,17 @@ pub(super) fn delete_branch(
     record: &Record,
     delete: bool,
 ) -> Result<Option<BranchResult>> {
-    let Some(name) = record.delete_branch.clone() else {
+    delete_requested(invocation, a, record, record.delete_branch.clone(), delete)
+}
+/// `delete_branch` for the branch `requested`, which the record need not name.
+fn delete_requested(
+    invocation: &Invocation,
+    a: &Allocation,
+    record: &Record,
+    requested: Option<String>,
+    delete: bool,
+) -> Result<Option<BranchResult>> {
+    let Some(name) = requested else {
         return Ok(None);
     };
     let common = identity(a)?
@@ -652,13 +662,15 @@ pub(super) fn remove(
     Ok(())
 }
 /// Records the removal of an interrupted one whose folder and registration
-/// are gone, as Git would have, and deletes the branch when it was asked.
+/// are gone, as Git would have, and deletes the branch `requested` with the
+/// rule of `delete_branch`.
 pub(super) fn reconcile(
     invocation: &Invocation,
     store: &mut Store,
     guard: &crate::checkout_guard::CheckoutGuard,
     a: &Allocation,
     h: &journal::History,
+    requested: Option<String>,
 ) -> Result<Option<BranchResult>> {
     let mut b = Budget::with_git(invocation);
     publish(
@@ -671,7 +683,7 @@ pub(super) fn reconcile(
         None,
         &mut b,
     )?;
-    let branch = delete_branch(invocation, a, &h.record, true)?;
+    let branch = delete_requested(invocation, a, &h.record, requested, true)?;
     publish(
         store,
         guard,
@@ -768,7 +780,8 @@ pub(crate) fn command(
                 }
                 checked(common.revalidate(&store))?;
                 checked(guard.revalidate(&store))?;
-                let branch = reconcile(invocation, &mut store, &guard, a, &h)?;
+                let requested = h.record.delete_branch.clone();
+                let branch = reconcile(invocation, &mut store, &guard, a, &h, requested)?;
                 return Ok(removed(a, &h.record, branch, Observed::default()));
             }
             (true, false) => {

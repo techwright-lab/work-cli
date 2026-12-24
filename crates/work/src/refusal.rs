@@ -57,11 +57,7 @@ const CODES: &[(&str, &[&str])] = &[
     ("inspection_incomplete", &["inspection incomplete"]),
     (
         "outcome_unknown",
-        &[
-            "outcome unknown",
-            "manual investigation",
-            "correct it by hand",
-        ],
+        &["outcome unknown", "correct it by hand"],
     ),
     (
         "collision",
