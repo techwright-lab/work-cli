@@ -471,6 +471,15 @@ fn verify_refs(
     }
     Ok(())
 }
+/// The refusal for a removal whose record has only the intent: `found` tells
+/// what is at the destination of `a`, and `act` what a person can do.
+#[cfg(not(target_os = "macos"))]
+fn outcome_unknown(a: &crate::allocate::Allocation, found: &str, act: &str) -> String {
+    format!(
+        "previous removal outcome unknown: the folder {} {found}; work does not run the removal again; {act}, then run the same command again; capacity held",
+        a.destination.display()
+    )
+}
 /// Fresh native absence plus retained parent identities. Never merely Path::exists.
 #[cfg(not(target_os = "macos"))]
 fn absent(a: &crate::allocate::Allocation, record: &Record, b: &mut Budget) -> Result<()> {
@@ -667,26 +676,76 @@ pub(crate) fn command(
         if h.phase == "removed" && simple::present(a)? {
             return leftover::retired(invocation, a, &h, confirmed);
         }
-        if h.phase == "intent" && simple::present(a)? && !simple::registered(invocation, a)? {
-            // Git stopped half way: it deleted the registration and left the
-            // folder, which work deletes when it is the folder of the record.
-            let mut b = Budget::with_git(invocation);
-            return leftover::half_way(
-                invocation,
-                (&mut store, &guard, &mut common),
-                a,
-                &h,
-                confirmed,
-                || absent(a, &h.record, &mut b).map_err(|e| format!("absence check: {e}")),
-            );
-        }
-        if h.phase == "intent" {
-            return Err("previous removal outcome unknown; capacity held; manual investigation required (no replay)".into());
-        }
         let mut b = Budget::with_git(invocation);
-        absent(a, &h.record, &mut b)?;
+        if h.phase == "intent" {
+            match (simple::present(a)?, simple::registered(invocation, a)?) {
+                // Git stopped half way: it deleted the registration and left
+                // the folder, which work deletes when it is the folder of the
+                // record.
+                (true, false) => {
+                    return leftover::half_way(
+                        invocation,
+                        (&mut store, &guard, &mut common),
+                        a,
+                        &h,
+                        confirmed,
+                        || absent(a, &h.record, &mut b).map_err(|e| format!("absence check: {e}")),
+                    );
+                }
+                (true, true) => {
+                    return Err(outcome_unknown(
+                        a,
+                        "is there and Git lists it",
+                        "inspect the folder, keep what you need, remove it with git worktree remove PATH",
+                    ));
+                }
+                (false, true) => {
+                    return Err(outcome_unknown(
+                        a,
+                        "is gone, but Git still lists it",
+                        "when the folder is gone for good, remove its registration with git worktree remove PATH",
+                    ));
+                }
+                (false, false) => {}
+            }
+            // Git removed the checkout, and work stopped before its record.
+            absent(a, &h.record, &mut b).map_err(|e| {
+                outcome_unknown(
+                    a,
+                    &format!("is gone and Git does not list it, but the proof of that is incomplete ({e})"),
+                    "fix the cause",
+                )
+            })?;
+        } else {
+            absent(a, &h.record, &mut b)?;
+        }
         checked(common.revalidate(&store))?;
         checked(guard.revalidate(&store))?;
+        if h.phase == "intent" {
+            let roots = preserved(&h.record);
+            if !confirmed {
+                return Ok(Report {
+                    next_action: "Git removed the checkout in an earlier removal that work did not record; the removal can be completed: stop all agents and editors, then repeat with --confirm-stopped",
+                    ..report(checkout, a.destination.clone(), roots, false)
+                });
+            }
+            // The record is fixed: a request of this command counts too. The
+            // interrupted removal can be days old, so another worktree can
+            // have the branch checked out: it stays, as for a held start.
+            let requested = delete_branch.then(|| a.request.branch.clone()).flatten();
+            let mut requested = h.record.delete_branch.clone().or(requested);
+            let mut kept = None;
+            if let Some(name) = &requested {
+                if held_start::checked_out(invocation, &identity(a)?.common_git_dir, name)? {
+                    kept = requested.take().map(held_start::kept_checked_out);
+                }
+            }
+            let branch = simple::reconcile(invocation, &mut store, &guard, a, &h, requested)?;
+            return Ok(Report {
+                branch: branch.or(kept),
+                ..report(checkout, a.destination.clone(), roots, true)
+            });
+        }
         let finishing = h.phase == "native_succeeded";
         if finishing && !confirmed {
             return Err(
@@ -829,6 +888,9 @@ pub(crate) fn command(
     ))?;
     #[cfg(test)]
     tests::boundary("after_native")?;
+    // A fresh budget: the inspection before the native removal must not leave
+    // too little of it to prove and record what Git did.
+    let b = &mut Budget::with_git(invocation);
     absent(a, &record, b).map_err(|e| format!("absence check: {e}"))?;
     publish(
         &mut store,
@@ -2776,6 +2838,131 @@ mod tests {
             .iter()
             .any(|r| r.as_str().unwrap().ends_with(root.trim())));
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    /// A finished checkout whose removal stopped after Git removed the folder,
+    /// before the record of it.
+    #[cfg(not(target_os = "macos"))]
+    fn stopped_after_native(options: &[&str]) -> ManagedFixture {
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        let mut args = vec!["remove", "inspection", "--confirm-stopped"];
+        args.extend(options);
+        let stopped = invoke(&f, &args, Some("after_native"));
+        assert!(!stopped.status.success(), "{stopped:?}");
+        assert!(!f.allocation.destination.exists());
+        assert!(!git_lists(&f, &f.allocation.destination));
+        f
+    }
+    /// The preview tells that the removal can be completed and changes
+    /// nothing; the confirmed removal records it, ends the charge and keeps
+    /// the branch.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_removal_that_git_did_and_work_did_not_record_completes() {
+        let f = stopped_after_native(&[]);
+        let events = || json(invoke(&f, &["events", "--json", "--limit", "1000"], None));
+        let before = events();
+        let preview = json(invoke(&f, &["remove", "inspection"], None));
+        assert_eq!(preview["outcome"], "preview");
+        assert_eq!(preview["charge_retained"], true);
+        assert!(
+            preview["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("the removal can be completed"),
+            "{preview}"
+        );
+        assert_eq!(events(), before);
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+        let confirmed = ["remove", "inspection", "--confirm-stopped"];
+        let removed = json(invoke(&f, &confirmed, None));
+        assert_eq!(removed["outcome"], "removed");
+        assert_eq!(removed["charge_retained"], false);
+        assert_eq!(removed["preserved_refs"], preview["preserved_refs"]);
+        assert!(removed.get("branch").is_none(), "{removed}");
+        assert!(has_branch(&f));
+        assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn has_branch(f: &ManagedFixture) -> bool {
+        let name = f.allocation.request.branch.as_deref().unwrap();
+        Command::new("git")
+            .current_dir(&f.repo)
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{name}"))
+            .status()
+            .unwrap()
+            .success()
+    }
+    /// The branch goes when the interrupted removal or this command asked for
+    /// it, and stays when another worktree has it checked out.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn delete_branch_applies_to_a_removal_that_work_did_not_record() {
+        let option: &[&str] = &["--delete-branch"];
+        for (first, second, elsewhere) in [
+            (option, &[][..], false),
+            (&[], option, false),
+            (&[], option, true),
+        ] {
+            let case = format!("{first:?} {second:?} {elsewhere}");
+            let f = stopped_after_native(first);
+            if elsewhere {
+                let git = Command::new("git")
+                    .current_dir(&f.repo)
+                    .args(["worktree", "add"])
+                    .arg(f.root.join("other"))
+                    .arg(f.allocation.request.branch.as_deref().unwrap())
+                    .output()
+                    .unwrap();
+                assert!(git.status.success(), "{case}: {git:?}");
+            }
+            let mut args = vec!["remove", "inspection", "--confirm-stopped"];
+            args.extend(second);
+            let removed = json(invoke(&f, &args, None));
+            assert_eq!(removed["outcome"], "removed", "{case}");
+            assert_eq!(removed["branch"]["deleted"], !elsewhere, "{case}");
+            assert_eq!(has_branch(&f), elsewhere, "{case}");
+        }
+    }
+    /// Each other state of a removal with only its intent stays held, and the
+    /// refusal names what is there.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn an_unrecorded_removal_stays_held_and_names_what_was_found() {
+        let confirmed = ["remove", "inspection", "--confirm-stopped"];
+        let held = |f: &ManagedFixture, found: &str| {
+            for args in [&confirmed[..2], &confirmed[..]] {
+                let refused = invoke(f, args, None);
+                assert!(!refused.status.success(), "{found}: {refused:?}");
+                let stderr = String::from_utf8_lossy(&refused.stderr);
+                assert!(stderr.contains("outcome unknown"), "{stderr}");
+                assert!(stderr.contains(found), "{found}: {stderr}");
+                assert_eq!(json(invoke(f, &["status", "--json"], None))["charged"], 1);
+            }
+        };
+        let f = ManagedFixture::new("sha1", "2");
+        json(invoke(&f, &["finish", "inspection"], None));
+        assert!(!invoke(&f, &confirmed, Some("after_intent"))
+            .status
+            .success());
+        let path = &f.allocation.destination;
+        held(&f, "is there and Git lists it");
+        assert!(path.join(".git").is_file());
+        std::fs::rename(path, f.temp.path().join("away")).unwrap();
+        held(&f, "is gone, but Git still lists it");
+        assert!(git_lists(&f, path));
+
+        let f = stopped_after_native(&[]);
+        let preserved = f
+            .repo
+            .join(".git/refs/work-preserved")
+            .join(f.allocation.checkout.to_string());
+        std::fs::remove_dir_all(preserved).unwrap();
+        held(
+            &f,
+            "the proof of that is incomplete (preservation ref missing",
+        );
     }
     #[test]
     fn uncertain_dispatch_never_replays_or_deletes_a_recreated_path() {

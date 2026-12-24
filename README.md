@@ -372,9 +372,37 @@ commands; they do not contain arbitrary concurrent filesystem changes.
 
 Capacity is released only after native Git removal and verified absence. If an
 interruption leaves a recorded successful native result, repeat `remove` to
-reconcile capacity. If the native outcome is unknown, the checkout remains
-charged and removal will not replay. `status` reports that hold for manual
-investigation.
+reconcile capacity.
+
+A removal can also stop before Work records what Git did. `status` then shows
+`removal outcome unknown`, and the checkout stays charged. Preview with
+`work remove UUID`: it looks at the folder and at the Git registration, and
+changes nothing. What you can do depends on what it finds:
+
+- **The folder and the registration are gone.** Git removed the checkout. The
+  preview says that the removal can be completed. `--confirm-stopped` proves
+  the absence again, records the removal and ends the charge; Git is not asked
+  to remove again. The branch stays, unless this command or the interrupted
+  one has `--delete-branch` and its rule passes; a branch that another
+  worktree has checked out stays too.
+- **The folder is there and Git does not list it.** Git stopped half way; see
+  below.
+
+Each other state of an ordinary removal on Linux refuses with the code
+`outcome_unknown`, keeps the charge, and names what was found. (On macOS, and
+for a removal with `--discard` or `--delete-ignored`, repeat the command with
+the same options: when Git still lists the folder that is there, the removal
+runs again.)
+
+- **The folder is there and Git lists it.** Git did not complete the removal.
+  Inspect the folder, keep what you need, and remove it with
+  `git worktree remove PATH`. Then run `work remove UUID --confirm-stopped`.
+- **The folder is gone and Git still lists it.** If you moved the folder, move
+  it back. If it is gone for good, remove the registration with
+  `git worktree remove PATH`. Then run the same `work remove` command.
+- **The proof of the absence is incomplete**, for example because a preserved
+  ref is missing. The refusal names the check that failed. Fix the cause and
+  run the same command again.
 
 Work deletes a folder at the destination that is no Git checkout any more in
 two cases only, and runs no Git command in it:

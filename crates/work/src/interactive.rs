@@ -240,7 +240,7 @@ pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
                 {
                     "fix the cause, then run work remove TASK_OR_ID --confirm-stopped again"
                 } else {
-                    "manual investigation required; removal will not replay"
+                    "preview work remove TASK_OR_ID: it says what is left and what to do"
                 }
             }
             Some("native_succeeded") => {

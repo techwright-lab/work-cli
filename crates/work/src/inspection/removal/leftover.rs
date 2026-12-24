@@ -521,7 +521,8 @@ pub(super) fn half_way(
     let (leftover, made_writable) = found.delete()?;
     absent()?;
     checked(common.revalidate(store))?;
-    let branch = simple::reconcile(invocation, store, guard, a, h)?;
+    let requested = h.record.delete_branch.clone();
+    let branch = simple::reconcile(invocation, store, guard, a, h, requested)?;
     Ok(Report {
         branch,
         made_writable,

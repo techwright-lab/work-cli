@@ -316,11 +316,9 @@ pub(super) fn command(
     // with `delete` false, only report.
     let branch = |kept: &[String], delete: bool| -> Result<Option<BranchResult>> {
         match a.request.branch.clone().filter(|_| options.delete_branch) {
-            Some(name) if checked_out(invocation, &common, &name)? => Ok(Some(BranchResult {
-                name,
-                deleted: false,
-                reason: Some(BRANCH_CHECKED_OUT),
-            })),
+            Some(name) if checked_out(invocation, Path::new(&common), &name)? => {
+                Ok(Some(kept_checked_out(name)))
+            }
             Some(name) => simple::branch_in(invocation, &common, name, kept, delete).map(Some),
             None => Ok(None),
         }
@@ -462,11 +460,24 @@ pub(super) fn command(
     Ok(released(&a, kept, branch, made_writable))
 }
 const BRANCH_CHECKED_OUT: &str = "another worktree has the branch checked out; the branch stays";
+/// The result for the branch `name`, which stays because of `checked_out`.
+pub(super) fn kept_checked_out(name: String) -> BranchResult {
+    BranchResult {
+        name,
+        deleted: false,
+        reason: Some(BRANCH_CHECKED_OUT),
+    }
+}
 /// Whether a worktree of the repository of the common Git directory `common`
 /// has the branch `name` checked out. When the release asks, the folder and
 /// the registration of the held checkout are gone, so this is another
 /// worktree: a `--reuse-branch` start of its branch fails at `git worktree add`.
-fn checked_out(invocation: &crate::git::GitInvocation, common: &str, name: &str) -> Result<bool> {
+pub(super) fn checked_out(
+    invocation: &crate::git::GitInvocation,
+    common: &Path,
+    name: &str,
+) -> Result<bool> {
+    let common = common.to_str().ok_or("unsupported common path")?;
     let listing = simple::success(
         invocation,
         None,
