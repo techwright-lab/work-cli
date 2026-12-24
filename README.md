@@ -375,10 +375,9 @@ interruption leaves a recorded successful native result, repeat `remove` to
 reconcile capacity.
 
 A removal can also stop before Work records what Git did. `status` then shows
-`removal outcome unknown`, the checkout stays charged, and Work does not run
-the removal again. Preview with `work remove UUID`: it looks at the folder and
-at the Git registration, and changes nothing. What you can do depends on what
-it finds:
+`removal outcome unknown`, and the checkout stays charged. Preview with
+`work remove UUID`: it looks at the folder and at the Git registration, and
+changes nothing. What you can do depends on what it finds:
 
 - **The folder and the registration are gone.** Git removed the checkout. The
   preview says that the removal can be completed. `--confirm-stopped` proves
@@ -389,8 +388,11 @@ it finds:
 - **The folder is there and Git does not list it.** Git stopped half way; see
   below.
 
-Each other state refuses with the code `outcome_unknown` on Linux, keeps the
-charge, and names what was found:
+Each other state of an ordinary removal on Linux refuses with the code
+`outcome_unknown`, keeps the charge, and names what was found. (On macOS, and
+for a removal with `--discard` or `--delete-ignored`, repeat the command with
+the same options: when Git still lists the folder that is there, the removal
+runs again.)
 
 - **The folder is there and Git lists it.** Git did not complete the removal.
   Inspect the folder, keep what you need, and remove it with
