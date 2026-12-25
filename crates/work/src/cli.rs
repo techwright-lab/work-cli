@@ -742,7 +742,10 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         crate::store::StoreError::OperationsInFlight => {
                             "finish refused: checkout operations in flight; tree and charge retained".into()
                         }
-                        _ => "finish refused: invalid existing authority, identity or writer context; tree and charge retained".into(),
+                        crate::store::StoreError::TooLarge(_) => {
+                            format!("finish refused: {error}; tree and charge retained")
+                        }
+                        _ => "finish refused: invalid existing authority, identity or writer context; tree and charge retained; work status says more".into(),
                     };
                     crate::refusal::Refusal::new("finish", reason).exit()
                 }
@@ -959,6 +962,13 @@ fn retire(invocation: &crate::git::GitInvocation, command: RetireCommand) {
     }
 }
 
+fn next_step(error: &crate::store::StoreError) -> String {
+    error
+        .next_step()
+        .map(|step| format!("; {step}"))
+        .unwrap_or_default()
+}
+
 fn print_events(after: i64, limit: u64, json: bool) {
     let config = Config::load().unwrap_or_else(|err| {
         eprintln!("{err}");
@@ -992,7 +1002,10 @@ fn print_events(after: i64, limit: u64, json: bool) {
             println!("last: {}", page.last);
         }
         Err(error) => {
-            eprintln!("events unavailable: {error}; nothing was changed");
+            eprintln!(
+                "events unavailable: {error}; nothing was changed{}",
+                next_step(&error)
+            );
             std::process::exit(1);
         }
     }
@@ -1042,7 +1055,8 @@ fn print_status(json: bool, live: bool) {
             }
             Err(error) => {
                 eprintln!(
-                    "status unavailable: {error}; existing authority was not initialized or repaired"
+                    "status unavailable: {error}; existing authority was not initialized or repaired{}",
+                    next_step(&error)
                 );
                 std::process::exit(1);
             }
