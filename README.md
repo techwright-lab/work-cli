@@ -9,8 +9,8 @@ or remote-preservation configuration is required.
 
 ## Download the binary
 
-The current release is v0.4.12. Its assets are on
-[GitHub Releases](https://github.com/techwright-lab/work-cli/releases/tag/v0.4.12).
+The current release is v0.4.13. Its assets are on
+[GitHub Releases](https://github.com/techwright-lab/work-cli/releases/tag/v0.4.13).
 Each platform has a standalone binary and a `.sha256` checksum file. On Linux,
 download both files to the current directory, then run the commands. On macOS,
 the commands download both files.
@@ -19,8 +19,8 @@ Linux x86_64:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-sha256sum --check work-0.4.12-linux-x86_64.sha256 &&
-  install -m 755 work-0.4.12-linux-x86_64 "$HOME/.local/bin/work" &&
+sha256sum --check work-0.4.13-linux-x86_64.sha256 &&
+  install -m 755 work-0.4.13-linux-x86_64 "$HOME/.local/bin/work" &&
   work --version
 ```
 
@@ -31,19 +31,19 @@ have no Linux arm64 binary.
 macOS on Apple Silicon:
 
 ```sh
-base=https://github.com/techwright-lab/work-cli/releases/download/v0.4.12
-curl -fLO "$base/work-0.4.12-macos-arm64" &&
-  curl -fLO "$base/work-0.4.12-macos-arm64.sha256"
+base=https://github.com/techwright-lab/work-cli/releases/download/v0.4.13
+curl -fLO "$base/work-0.4.13-macos-arm64" &&
+  curl -fLO "$base/work-0.4.13-macos-arm64.sha256"
 mkdir -p "$HOME/.local/bin"
-shasum -a 256 -c work-0.4.12-macos-arm64.sha256 &&
-  install -m 755 work-0.4.12-macos-arm64 "$HOME/.local/bin/work" &&
+shasum -a 256 -c work-0.4.13-macos-arm64.sha256 &&
+  install -m 755 work-0.4.13-macos-arm64 "$HOME/.local/bin/work" &&
   work --version
 ```
 
 The macOS binary is not signed or notarized. A file that curl downloads runs.
 A file that a browser downloads has a quarantine attribute, and macOS blocks it.
 Remove the attribute before you install the file:
-`xattr -d com.apple.quarantine work-0.4.12-macos-arm64`.
+`xattr -d com.apple.quarantine work-0.4.13-macos-arm64`.
 
 Native `work setup` requires v0.3.0+.
 
@@ -403,6 +403,14 @@ runs again.)
 - **The proof of the absence is incomplete**, for example because a preserved
   ref is missing. The refusal names the check that failed. Fix the cause and
   run the same command again.
+
+A reboot can give a file system another device number (Btrfs does). Work
+compares the folders that a removal recorded by their inode, and by their device
+too while the boot is that of the start. After a reboot since the start, another
+device number is no change. The removal record has no boot of its own: when its
+parent folder is on another device than the checkout had at its start, the
+removal began after a reboot, a later one cannot be shown, and the device must
+be equal.
 
 Work deletes a folder at the destination that is no Git checkout any more in
 two cases only, and runs no Git command in it:

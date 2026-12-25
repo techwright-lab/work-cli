@@ -418,6 +418,25 @@ fn record(
         delete_ignored: false,
     })
 }
+/// Whether a folder whose device and inode are `current` now is the folder that
+/// the removal `record` of `a` names as `recorded`: the same inode, and the same
+/// device or, after a reboot, any device. The record keeps no boot of its own;
+/// the checkout identity has the boot of the start. A parent recorded on another
+/// device than the checkout had at its start tells that the removal began in a
+/// later boot than the start. Then a boot other than that of the start does not
+/// show a reboot since the removal, and the device must be equal.
+fn same_folder(
+    a: &crate::allocate::Allocation,
+    record: &Record,
+    recorded: (u64, u64),
+    current: (u64, u64),
+) -> Result<bool> {
+    let identity = identity(a)?;
+    if record.parent.0 != identity.directory.device {
+        return Ok(current == recorded);
+    }
+    checked(crate::identity::same_folder(identity, recorded, current))
+}
 #[cfg(not(target_os = "macos"))]
 fn preserve(a: &crate::allocate::Allocation, roots: &[String], b: &mut Budget) -> Result<()> {
     for (reference, root) in references(a.checkout, roots).iter().zip(roots) {
@@ -480,6 +499,27 @@ fn outcome_unknown(a: &crate::allocate::Allocation, found: &str, act: &str) -> S
         a.destination.display()
     )
 }
+/// Whether the parent of the destination of `a` and its common Git folder are
+/// still those of the removal `record`, which `absent` asks after a delete.
+#[cfg(not(target_os = "macos"))]
+fn retained(a: &crate::allocate::Allocation, record: &Record) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = a.destination.parent().ok_or("missing parent")?;
+    for (path, recorded, changed) in [
+        (parent, record.parent, PARENT_CHANGED),
+        (&identity(a)?.common_git_dir, record.common, COMMON_CHANGED),
+    ] {
+        let now = std::fs::symlink_metadata(path).map_err(|e| format!("{changed}: {e}"))?;
+        if !same_folder(a, record, recorded, (now.dev(), now.ino()))? {
+            return Err(changed.into());
+        }
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "macos"))]
+const PARENT_CHANGED: &str = "removal parent identity changed";
+#[cfg(not(target_os = "macos"))]
+const COMMON_CHANGED: &str = "common identity changed";
 /// Fresh native absence plus retained parent identities. Never merely Path::exists.
 #[cfg(not(target_os = "macos"))]
 fn absent(a: &crate::allocate::Allocation, record: &Record, b: &mut Budget) -> Result<()> {
@@ -488,8 +528,8 @@ fn absent(a: &crate::allocate::Allocation, record: &Record, b: &mut Budget) -> R
         a.destination.parent().ok_or("missing parent")?,
         b,
     ))?;
-    if parent.root_dev_ino() != record.parent {
-        return Err("removal parent identity changed".into());
+    if !same_folder(a, record, record.parent, parent.root_dev_ino())? {
+        return Err(PARENT_CHANGED.into());
     }
     checked(
         parent.absent(
@@ -504,8 +544,8 @@ fn absent(a: &crate::allocate::Allocation, record: &Record, b: &mut Budget) -> R
     checked(parent.recheck(b))?;
     let mut common = checked(filesystem::Manifest::new(&identity.common_git_dir, b))?;
     checked(recovery_refs::sync::persistent_manifest(&common))?;
-    if common.root_dev_ino() != record.common {
-        return Err("common identity changed".into());
+    if !same_folder(a, record, record.common, common.root_dev_ino())? {
+        return Err(COMMON_CHANGED.into());
     }
     // Native Git removes the now-empty worktrees directory when deleting its
     // last registration. Anchor that absence at the retained common directory.
@@ -683,6 +723,8 @@ pub(crate) fn command(
                 // the folder, which work deletes when it is the folder of the
                 // record.
                 (true, false) => {
+                    // Before the delete: the proof after it needs both folders.
+                    retained(a, &h.record).map_err(|e| not_checkout(a, &e))?;
                     return leftover::half_way(
                         invocation,
                         (&mut store, &guard, &mut common),
@@ -1184,7 +1226,7 @@ mod tests {
     fn a_reboot_since_start_does_not_hold_removal() {
         let f = ManagedFixture::new("sha1", "2");
         json(invoke(&f, &["finish", "inspection"], None));
-        record_other_device(&f, Some("00000000-0000-4000-8000-000000000001"));
+        record_other_device(&f, Some(OTHER_BOOT));
         let removed = json(invoke(
             &f,
             &["remove", "inspection", "--confirm-stopped"],
@@ -1208,6 +1250,191 @@ mod tests {
         );
         assert!(f.allocation.destination.exists());
         assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+    }
+    #[cfg(target_os = "linux")]
+    const OTHER_BOOT: &str = "00000000-0000-4000-8000-000000000001";
+    /// What a removal that began in the boot of the start leaves behind when
+    /// each device number is another one now, and, with `boot_id`, the boot too.
+    #[cfg(target_os = "linux")]
+    fn removal_on_other_device(f: &ManagedFixture, boot_id: Option<&str>) {
+        rewrite_records(
+            f,
+            |identity| {
+                if let Some(boot_id) = boot_id {
+                    identity.boot_id = boot_id.into();
+                }
+                identity.directory.device += 1;
+            },
+            other_device,
+        );
+    }
+    #[cfg(target_os = "linux")]
+    fn other_device(record: &mut Record) {
+        for folder in [
+            &mut record.common,
+            &mut record.parent,
+            &mut record.private_parent,
+        ] {
+            folder.0 += 1;
+        }
+    }
+    /// A removal that stopped after Git removed the folder, before or after
+    /// the record of it, completes after a reboot that gave the file system
+    /// another device number.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_reboot_since_removal_does_not_hold_its_completion() {
+        for stage in ["after_native", "after_result"] {
+            let f = stopped_at(stage, &[]);
+            removal_on_other_device(&f, Some(OTHER_BOOT));
+            let removed = json(invoke(
+                &f,
+                &["remove", "inspection", "--confirm-stopped"],
+                None,
+            ));
+            assert_eq!(removed["outcome"], "removed", "{stage}");
+            assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 0);
+        }
+    }
+    /// The records show no reboot since the removal, or name another folder:
+    /// another device in the same boot, another inode after a reboot, and a
+    /// removal that began in a later boot than the start (its parent is not on
+    /// the device of the start), whose own boot no record has.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_folder_that_a_reboot_does_not_explain_holds_the_completion() {
+        type Change = fn(&ManagedFixture);
+        let cases: [(&str, Change, &str); 4] = [
+            (
+                "same boot",
+                |f| removal_on_other_device(f, None),
+                PARENT_CHANGED,
+            ),
+            (
+                "another parent",
+                |f| {
+                    removal_on_other_device(f, Some(OTHER_BOOT));
+                    rewrite_records(f, |_| {}, |record| record.parent.1 += 1);
+                },
+                PARENT_CHANGED,
+            ),
+            (
+                "another common folder",
+                |f| {
+                    removal_on_other_device(f, Some(OTHER_BOOT));
+                    rewrite_records(f, |_| {}, |record| record.common.1 += 1);
+                },
+                COMMON_CHANGED,
+            ),
+            (
+                "removal in a later boot",
+                |f| {
+                    removal_on_other_device(f, Some(OTHER_BOOT));
+                    rewrite_records(f, |identity| identity.directory.device += 1, |_| {});
+                },
+                PARENT_CHANGED,
+            ),
+        ];
+        for stage in ["after_native", "after_result"] {
+            for (case, change, found) in &cases {
+                let f = stopped_at(stage, &[]);
+                change(&f);
+                let held = invoke(&f, &["remove", "inspection", "--confirm-stopped"], None);
+                assert!(!held.status.success(), "{stage} {case}: {held:?}");
+                let stderr = String::from_utf8_lossy(&held.stderr);
+                assert!(stderr.contains(found), "{stage} {case}: {stderr}");
+                assert_eq!(json(invoke(&f, &["status", "--json"], None))["charged"], 1);
+            }
+        }
+    }
+    /// The folder that Git left half way, and the folder of a removed checkout
+    /// on disk again, are known after a reboot, and refuse with another device
+    /// in the same boot.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_folder_on_disk_again_is_known_after_a_reboot() {
+        for options in PATHS {
+            for retired in [false, true] {
+                for boot_id in [Some(OTHER_BOOT), None] {
+                    let case = format!("{options:?} {retired} {boot_id:?}");
+                    let f = fixture();
+                    json(invoke(&f, &["finish", "inspection"], None));
+                    let mut confirmed = vec!["remove", "inspection", "--confirm-stopped"];
+                    confirmed.extend(*options);
+                    let path = &f.allocation.destination;
+                    if retired {
+                        json(invoke(&f, &confirmed, None));
+                        std::fs::create_dir(path).unwrap();
+                    } else {
+                        stopped_half_way(&f, options, Left::GitFile);
+                    }
+                    removal_on_other_device(&f, boot_id);
+                    let result = invoke(&f, &confirmed, None);
+                    assert_eq!(
+                        result.status.success(),
+                        boot_id.is_some(),
+                        "{case}: {result:?}"
+                    );
+                    assert_eq!(path.exists(), boot_id.is_none(), "{case}");
+                    if !retired && boot_id.is_none() {
+                        chmod(&path.join("tmp/gomod/m"), 0o755);
+                    }
+                }
+            }
+        }
+    }
+    /// A removal that began in a later boot than the start, and that Git
+    /// stopped half way: it completes in the boot of the removal. On another
+    /// device it refuses before the delete, as the proof after it would.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_half_way_removal_of_a_later_boot_deletes_only_what_it_can_record() {
+        for moved in [false, true] {
+            let f = fixture();
+            json(invoke(&f, &["finish", "inspection"], None));
+            stopped_half_way(&f, &[], Left::GitFile);
+            rewrite_records(
+                &f,
+                |identity| {
+                    identity.boot_id = OTHER_BOOT.into();
+                    identity.directory.device += 2;
+                },
+                |record| {
+                    if moved {
+                        other_device(record);
+                    }
+                },
+            );
+            let path = &f.allocation.destination;
+            let confirmed = ["remove", "inspection", "--confirm-stopped"];
+            let result = invoke(&f, &confirmed, None);
+            assert_eq!(result.status.success(), !moved, "{result:?}");
+            assert_eq!(path.join("tmp/gomod/m/f").exists(), moved);
+            if moved {
+                let refused = refusal(result);
+                assert_eq!(refused["reason_code"], "not_checkout", "{refused}");
+                let reason = refused["reason"].as_str().unwrap();
+                assert!(reason.contains(PARENT_CHANGED), "{refused}");
+                chmod(&path.join("tmp/gomod/m"), 0o755);
+            }
+        }
+    }
+    /// The same command runs an interrupted `--discard` again after a reboot,
+    /// and not with another device in the same boot.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_reboot_since_an_interrupted_discard_does_not_hold_it() {
+        for boot_id in [Some(OTHER_BOOT), None] {
+            let f = ManagedFixture::new("sha1", "2");
+            json(invoke(&f, &["finish", "inspection"], None));
+            let discard = ["remove", "inspection", "--confirm-stopped", "--discard"];
+            let interrupted = invoke(&f, &discard, Some("after_intent"));
+            assert!(!interrupted.status.success(), "{interrupted:?}");
+            removal_on_other_device(&f, boot_id);
+            let result = invoke(&f, &discard, None);
+            assert_eq!(result.status.success(), boot_id.is_some(), "{result:?}");
+            assert_eq!(f.allocation.destination.exists(), boot_id.is_none());
+        }
     }
     #[test]
     #[cfg(not(target_os = "macos"))]
@@ -2843,11 +3070,16 @@ mod tests {
     /// before the record of it.
     #[cfg(not(target_os = "macos"))]
     fn stopped_after_native(options: &[&str]) -> ManagedFixture {
+        stopped_at("after_native", options)
+    }
+    /// The same, stopped at `stage`, `after_native` or later.
+    #[cfg(not(target_os = "macos"))]
+    fn stopped_at(stage: &str, options: &[&str]) -> ManagedFixture {
         let f = ManagedFixture::new("sha1", "2");
         json(invoke(&f, &["finish", "inspection"], None));
         let mut args = vec!["remove", "inspection", "--confirm-stopped"];
         args.extend(options);
-        let stopped = invoke(&f, &args, Some("after_native"));
+        let stopped = invoke(&f, &args, Some(stage));
         assert!(!stopped.status.success(), "{stopped:?}");
         assert!(!f.allocation.destination.exists());
         assert!(!git_lists(&f, &f.allocation.destination));
