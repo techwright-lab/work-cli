@@ -22,6 +22,9 @@ pub struct Report {
     pub repositories: Vec<PathBuf>,
     pub inventory: Vec<Entry>,
     pub accounting: Accounting,
+    /// The sizes of the store files and the limit above which each command
+    /// refuses; null when the store is not configured or not readable.
+    pub store_size: Option<store::StoreSize>,
     pub managed_filesystem_count: Option<u64>,
     pub headroom: Vec<Headroom>,
     pub uncertainties: Vec<String>,
@@ -376,11 +379,27 @@ pub(crate) fn report_with_git(
                     else { "unregistered immediate child; subtree not searched for nested checkouts" } });
         }
     }
+    let mut too_large = None;
     let charges = config
         .trusted_registry
         .as_ref()
         .zip(config.store_dir.as_ref())
-        .and_then(|(registry, store)| store::report_existing(registry, store, &roots).ok());
+        .and_then(
+            |(registry, store)| match store::report_existing(registry, store, &roots) {
+                Ok(charges) => Some(charges),
+                Err(error) => {
+                    if matches!(error, store::StoreError::TooLarge(_)) {
+                        too_large = Some(error.to_string());
+                    }
+                    None
+                }
+            },
+        );
+    // After the accounting, which on macOS moves a log that is above the limit.
+    let store_size = config
+        .store_dir
+        .as_ref()
+        .and_then(|dir| store::StoreSize::measure(dir, "store.sqlite").ok());
     let status = if charges.is_some() {
         "available"
     } else {
@@ -388,6 +407,7 @@ pub(crate) fn report_with_git(
     };
     let mut uncertainties: Vec<String> = uncertainties.into_iter().map(str::to_owned).collect();
     uncertainties.extend(repository_failures);
+    uncertainties.extend(too_large);
     if let Ok(binding) = invocation.binding() {
         let (found, oldest) = (binding.version(), crate::git::OLDEST_RUN_GIT_VERSION);
         if found < oldest {
@@ -400,6 +420,7 @@ pub(crate) fn report_with_git(
     uncertainties.dedup();
     Ok(Report { git: git_diagnostics, version: 1, repositories: repos.into_keys().collect(), inventory: entries.into_values().collect(),
         accounting: Accounting { status, charges: charges.unwrap_or_default(), reason: "accounting records lack checkout filesystem paths; cannot certify managed filesystem identity yet. Unknown means missing, partial, unsafe, unreadable or over-budget authority/store evidence; no initialization or repair attempted" },
+        store_size,
         managed_filesystem_count: None, headroom, uncertainties,
         size_basis: "bounded logical regular-file lengths, not allocated or reclaimed disk bytes; null means incomplete/unsafe. Immediate root children only; nested checkouts are not exhaustively discovered. SQLite read-only WAL locks may update existing SHM bookkeeping; not byte immutability" })
 }
