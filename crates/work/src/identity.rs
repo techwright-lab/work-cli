@@ -138,11 +138,22 @@ fn recorded_by_native_boot_provider(recorded: &str) -> bool {
 /// number may change only across a reboot, and only a boot identity from this
 /// platform's provider can show one: a foreign record never reads as a reboot.
 pub(crate) fn device_fits_record(current: &CheckoutIdentity, prior: &CheckoutIdentity) -> bool {
-    device_fits(prior, &current.boot_id, current.directory.device)
+    device_fits(
+        prior,
+        prior.directory.device,
+        &current.boot_id,
+        current.directory.device,
+    )
 }
-/// Whether `device`, observed in the boot `boot_id`, fits the recorded device
-/// of `prior`: the same device in the same boot, any device after a reboot.
-pub(crate) fn device_fits(prior: &CheckoutIdentity, boot_id: &str, device: u64) -> bool {
+/// Whether `device`, observed in the boot `boot_id`, fits the device `recorded`
+/// in the boot of `prior`: the same device in the same boot, any device after a
+/// reboot.
+pub(crate) fn device_fits(
+    prior: &CheckoutIdentity,
+    recorded: u64,
+    boot_id: &str,
+    device: u64,
+) -> bool {
     #[cfg(target_os = "macos")]
     if !recorded_by_native_boot_provider(&prior.boot_id) {
         return false;
@@ -152,7 +163,19 @@ pub(crate) fn device_fits(prior: &CheckoutIdentity, boot_id: &str, device: u64) 
     if prior.boot_id.contains(':') {
         return false;
     }
-    boot_id != prior.boot_id || device == prior.directory.device
+    boot_id != prior.boot_id || device == recorded
+}
+/// Whether a folder whose device and inode are `current` now is the folder
+/// `recorded` in the boot of `prior`: the same inode, and a device that fits
+/// (see `device_fits`).
+pub(crate) fn same_folder(
+    prior: &CheckoutIdentity,
+    recorded: (u64, u64),
+    current: (u64, u64),
+) -> io::Result<bool> {
+    Ok(current == recorded
+        || (current.1 == recorded.1
+            && device_fits(prior, recorded.0, &boot_identity()?, current.0)))
 }
 /// Open first, then validate the descriptor: no symlink/FIFO/device or unbounded reads.
 pub(crate) fn read_metadata(path: &Path, limit: usize) -> io::Result<Vec<u8>> {

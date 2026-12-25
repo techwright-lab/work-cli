@@ -404,6 +404,14 @@ runs again.)
   ref is missing. The refusal names the check that failed. Fix the cause and
   run the same command again.
 
+A reboot can give a file system another device number (Btrfs does). Work
+compares the folders that a removal recorded by their inode, and by their device
+too while the boot is that of the start. After a reboot since the start, another
+device number is no change. The removal record has no boot of its own: when its
+parent folder is on another device than the checkout had at its start, the
+removal began after a reboot, a later one cannot be shown, and the device must
+be equal.
+
 Work deletes a folder at the destination that is no Git checkout any more in
 two cases only, and runs no Git command in it:
 

@@ -5,17 +5,18 @@
 //! - **Half way.** The record has the intent, Git does not list the folder,
 //!   and the folder is there: `git worktree remove` deleted the registration
 //!   and stopped. When the device and inode of the folder are those of the
-//!   record's checkout identity, and the folder was made before the task was
-//!   finished, it is the folder that the start made and Git began to delete.
+//!   record's checkout identity (after a reboot the device can be another),
+//!   and the folder was made before the task was finished, it is the folder
+//!   that the start made and Git began to delete.
 //!   Git deletes the entries in the order of the file system, so its `.git`
 //!   file can stay: a regular file of one line `gitdir: PATH` whose PATH is
 //!   directly below the folder `worktrees` of the common Git folder and is
 //!   gone is part of the leftover; each other `.git` refuses.
 //! - **A retired checkout.** A writer made the folder again after the removal.
-//!   When its parent is the folder of the removal record (device and inode,
-//!   made before the removal began), it is a folder on the device of that
-//!   parent and no mount point, has no `.git` entry, and Git does not list it,
-//!   it is that folder and nothing else.
+//!   When its parent is the folder of the removal record (device and inode, see
+//!   `same_folder`, made before the removal began), it is a folder on the
+//!   device of that parent and no mount point, has no `.git` entry, and Git
+//!   does not list it, it is that folder and nothing else.
 //!
 //! A file system can give the inode of a deleted folder to a new folder at
 //! the same path, so a device and an inode alone do not name a folder. Its
@@ -230,7 +231,7 @@ pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> R
         })?;
     let parent_id = dev_ino(&parent).map_err(|e| cannot(parent_path, "read", e, held))?;
     if let Case::Retired(h) = case {
-        if parent_id != h.record.parent {
+        if !same_folder(a, &h.record, h.record.parent, parent_id)? {
             return Err(refuse("its parent is not the folder of the removal record"));
         }
         // The record read the parent before work made the operation.
@@ -262,8 +263,13 @@ pub(super) fn find(invocation: &Invocation, a: &Allocation, case: Case<'_>) -> R
     let (device, inode) = dev_ino(&folder).map_err(|e| cannot(&path, "read", e, held))?;
     match case {
         Case::HalfWay(h) => {
-            let recorded = &identity(a)?.directory;
-            if (device, inode) != (recorded.device, recorded.inode) {
+            let prior = identity(a)?;
+            let recorded = (prior.directory.device, prior.directory.inode);
+            if !checked(crate::identity::same_folder(
+                prior,
+                recorded,
+                (device, inode),
+            ))? {
                 return Err(refuse(
                     "its device or inode is not that of the folder that the start made",
                 ));

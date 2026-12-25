@@ -2230,7 +2230,7 @@ impl GitInputs {
             .strip_suffix(b"\n")
             .and_then(|id| std::str::from_utf8(id).ok())
             .ok_or(IncompleteReason::Changed)?;
-        if !crate::identity::device_fits(identity, current, device) {
+        if !crate::identity::device_fits(identity, identity.directory.device, current, device) {
             return Err(IncompleteReason::Changed);
         }
         let version = git_success(None, &["--version"], b"", b)?;

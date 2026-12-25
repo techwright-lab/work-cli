@@ -828,6 +828,16 @@ pub(crate) fn command(
                 fresh.delete_branch = h.record.delete_branch.clone();
                 fresh.no_preserve = h.record.no_preserve;
                 fresh.delete_ignored = h.record.delete_ignored;
+                // The folders of the record, whose device a reboot can change.
+                for (now, recorded) in [
+                    (&mut fresh.common, h.record.common),
+                    (&mut fresh.parent, h.record.parent),
+                    (&mut fresh.private_parent, h.record.private_parent),
+                ] {
+                    if same_folder(a, &h.record, recorded, *now)? {
+                        *now = recorded;
+                    }
+                }
                 if fresh != h.record {
                     return Err("checkout changed since the interrupted removal; capacity held; correct it by hand".into());
                 }
