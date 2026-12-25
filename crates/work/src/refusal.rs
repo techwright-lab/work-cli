@@ -34,6 +34,9 @@ const CODES: &[(&str, &[&str])] = &[
     ("not_checkout", &["is not the checkout of this store"]),
     ("locked", &["locked by another work command"]),
     ("in_flight", &["checkout operations in flight"]),
+    // Before `store_too_large`: its text holds both.
+    ("store_in_use", &["while another process uses the store"]),
+    ("store_too_large", &["store too large"]),
     ("not_found", &["no single checkout matches"]),
     ("unfinished", &["task not finished"]),
     ("capacity", &["capacity unavailable"]),
@@ -89,7 +92,7 @@ const CODES: &[(&str, &[&str])] = &[
     ("outcome_conflict", &["finished earlier with outcome"]),
     ("changed", &["changed"]),
 ];
-const RETRY: &[&str] = &["locked", "in_flight", "changed"];
+const RETRY: &[&str] = &["locked", "in_flight", "store_in_use", "changed"];
 
 /// The reason code of a refusal text, and whether a retry can succeed.
 pub(crate) fn classify(reason: &str) -> (&'static str, bool) {
@@ -223,6 +226,17 @@ mod tests {
                 "the folder /w/x is not the checkout of this store (it holds /w/x/m, a folder \
                  on another device or a mount point); work deletes nothing in it; capacity held",
                 "not_checkout",
+                false,
+            ),
+            (
+                "finish refused: store too large: x; x-wal cannot move into x while another \
+                 process uses the store: run the command again",
+                "store_in_use",
+                true,
+            ),
+            (
+                "finish refused: store too large: x; no work command makes it smaller",
+                "store_too_large",
                 false,
             ),
             ("remove held: lifecycle context changed", "changed", true),

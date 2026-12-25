@@ -1,4 +1,4 @@
-use super::{commit, database, StoreError};
+use super::{commit, database, inspect_database_readonly, StoreError, REPORT_DATABASE_BYTES};
 use rusqlite::Connection;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -84,14 +84,49 @@ fn failed_commit_on_the_allocation_paths_keeps_the_sqlite_text() {
         .is_some_and(|inner| !inner.is::<StoreError>()));
 }
 
+#[test]
+fn a_database_above_the_limit_is_refused_for_its_size_with_what_to_do() {
+    let (_temp, dir) = private_directory();
+    drop(bootstrap(&dir));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(NAME))
+        .unwrap()
+        .set_len(REPORT_DATABASE_BYTES + 1)
+        .unwrap();
+    let Err(error) = inspect_database_readonly(&dir, NAME) else {
+        panic!("a database above the limit was read");
+    };
+    let StoreError::TooLarge(size) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(size.database_bytes, REPORT_DATABASE_BYTES + 1);
+    let text = error.to_string();
+    for part in [
+        "store too large",
+        "16777217",
+        &size.log_bytes.to_string(),
+        &size.index_bytes.to_string(),
+        "the limit is 16777216",
+        "keep the store files as they are",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(crate::refusal::classify(&text), ("store_too_large", false));
+}
+
 #[cfg(target_os = "macos")]
 mod darwin {
     use super::super::{
-        checkpoint_checked, require_complete_checkpoint, require_darwin_full_sync, sync_dir,
-        verify_darwin_connection, Checkpoint, CheckpointMode,
+        checkpoint_checked, require_darwin_full_sync, sync_dir, verify_darwin_connection,
+        Checkpoint, DARWIN_LOG_BYTES,
     };
     use super::*;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::{
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
 
     fn insert(conn: &Connection) {
         conn.execute("INSERT INTO entries VALUES(1)", []).unwrap();
@@ -100,6 +135,31 @@ mod darwin {
         std::fs::metadata(dir.join(format!("{NAME}-wal")))
             .unwrap()
             .len()
+    }
+
+    fn rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+            .unwrap()
+    }
+    fn hold_reader(dir: &Path) -> Connection {
+        // Not a mutable open of Work: that would move the log.
+        let reader = Connection::open(dir.join(NAME)).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM entries;")
+            .unwrap();
+        reader
+    }
+    /// Adds one row and writes it again until the log is above `bytes`.
+    fn fill_log(conn: &Connection, bytes: u64) {
+        conn.execute("INSERT INTO entries VALUES(zeroblob(1000000))", [])
+            .unwrap();
+        for _ in 0..=bytes / 1_000_000 {
+            conn.execute(
+                "UPDATE entries SET value=randomblob(1000000) WHERE length(value)=1000000",
+                [],
+            )
+            .unwrap();
+        }
     }
 
     #[test]
@@ -180,15 +240,12 @@ mod darwin {
     }
 
     #[test]
-    fn unobstructed_checkpoint_reports_every_frame_and_truncates_the_wal() {
+    fn unobstructed_checkpoint_moves_every_frame_and_truncates_the_wal() {
         let (_temp, dir) = private_directory();
         let conn = bootstrap(&dir);
         insert(&conn);
-        let passive = checkpoint_checked(&conn, CheckpointMode::Passive).unwrap();
-        assert!(!passive.busy && passive.log > 0 && passive.checkpointed == passive.log);
-        require_complete_checkpoint(passive).unwrap();
         assert!(wal_bytes(&dir) > 0);
-        let truncated = checkpoint_checked(&conn, CheckpointMode::Truncate).unwrap();
+        let truncated = checkpoint_checked(&conn).unwrap();
         assert_eq!(
             truncated,
             Checkpoint {
@@ -197,47 +254,119 @@ mod darwin {
                 checkpointed: 0
             }
         );
-        require_complete_checkpoint(truncated).unwrap();
+        assert!(truncated.complete());
         assert_eq!(wal_bytes(&dir), 0);
+        assert_eq!(rows(&reopen(&dir)), 1);
     }
 
     #[test]
-    fn checkpoint_behind_a_held_reader_is_reported_and_refused() {
+    fn checkpoint_behind_a_held_reader_is_reported_as_incomplete() {
         let (_temp, dir) = private_directory();
         let writer = bootstrap(&dir);
         insert(&writer);
-        let reader = reopen(&dir);
-        reader
-            .execute_batch("BEGIN; SELECT count(*) FROM entries;")
-            .unwrap();
+        let reader = hold_reader(&dir);
         insert(&writer);
 
-        let passive = checkpoint_checked(&writer, CheckpointMode::Passive).unwrap();
-        assert!(!passive.busy && passive.checkpointed < passive.log);
-        assert!(matches!(
-            require_complete_checkpoint(passive),
-            Err(StoreError::CheckpointIncomplete)
-        ));
-        let truncate = checkpoint_checked(&writer, CheckpointMode::Truncate).unwrap();
-        assert!(truncate.busy);
-        assert!(matches!(
-            require_complete_checkpoint(truncate),
-            Err(StoreError::CheckpointIncomplete)
-        ));
+        let held = checkpoint_checked(&writer).unwrap();
+        assert!(held.busy && held.checkpointed < held.log && !held.complete());
         assert!(wal_bytes(&dir) > 0);
 
         reader.execute_batch("ROLLBACK;").unwrap();
-        require_complete_checkpoint(checkpoint_checked(&writer, CheckpointMode::Truncate).unwrap())
-            .unwrap();
+        assert!(checkpoint_checked(&writer).unwrap().complete());
         assert_eq!(wal_bytes(&dir), 0);
+    }
+
+    // SQLite gives (1, -1, -1) then: it must not read as an unsafe store.
+    #[test]
+    fn checkpoint_beside_the_checkpoint_of_another_connection_is_incomplete() {
+        let (_temp, dir) = private_directory();
+        let writer = bootstrap(&dir);
+        let reader = hold_reader(&dir);
+        insert(&writer);
+        let path = dir.join(NAME);
+        // The busy handler runs while it waits for the reader, and then this
+        // connection has the checkpoint lock.
+        static WAITS: AtomicBool = AtomicBool::new(false);
+        let other = std::thread::spawn(move || {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_handler(Some(|tries| {
+                WAITS.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+                tries < 2000
+            }))
+            .unwrap();
+            checkpoint_checked(&conn).unwrap()
+        });
+        for _ in 0..2000 {
+            if WAITS.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let beside = checkpoint_checked(&writer).unwrap();
+        assert_eq!((beside.busy, beside.log, beside.checkpointed), (true, 0, 0));
+        assert!(!beside.complete());
+        reader.execute_batch("ROLLBACK;").unwrap();
+        assert!(other.join().unwrap().complete());
     }
 
     #[test]
     fn checkpoint_outside_wal_mode_is_refused() {
         let conn = Connection::open_in_memory().unwrap();
-        assert!(matches!(
-            checkpoint_checked(&conn, CheckpointMode::Passive),
-            Err(StoreError::Unsafe)
-        ));
+        assert!(matches!(checkpoint_checked(&conn), Err(StoreError::Unsafe)));
+    }
+
+    #[test]
+    fn a_mutable_open_moves_a_log_above_the_bound_and_leaves_a_smaller_one() {
+        let (_temp, dir) = private_directory();
+        let conn = bootstrap(&dir);
+        insert(&conn);
+        let small = wal_bytes(&dir);
+        drop(reopen(&dir));
+        assert_eq!(wal_bytes(&dir), small);
+        fill_log(&conn, DARWIN_LOG_BYTES);
+        drop(conn);
+        assert!(wal_bytes(&dir) > DARWIN_LOG_BYTES);
+        let conn = reopen(&dir);
+        assert_eq!(wal_bytes(&dir), 0);
+        assert_eq!(rows(&conn), 2);
+        verify_darwin_connection(&conn).unwrap();
+    }
+
+    #[test]
+    fn a_held_reader_delays_the_move_and_fails_no_open_or_write() {
+        let (_temp, dir) = private_directory();
+        let writer = bootstrap(&dir);
+        fill_log(&writer, DARWIN_LOG_BYTES);
+        let reader = hold_reader(&dir);
+        insert(&writer);
+        let conn = reopen(&dir);
+        insert(&conn);
+        assert!(wal_bytes(&dir) > DARWIN_LOG_BYTES);
+        assert_eq!(rows(&reader), 1);
+        reader.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(rows(&reopen(&dir)), 3);
+        assert_eq!(wal_bytes(&dir), 0);
+    }
+
+    #[test]
+    fn a_store_above_the_limit_for_its_log_opens_again_when_no_reader_holds_it() {
+        let (_temp, dir) = private_directory();
+        let writer = bootstrap(&dir);
+        fill_log(&writer, REPORT_DATABASE_BYTES);
+        drop(writer);
+        let reader = hold_reader(&dir);
+        let Err(error) = inspect_database_readonly(&dir, NAME) else {
+            panic!("a log above the limit was read");
+        };
+        assert!(matches!(error, StoreError::TooLarge(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("run the command again"), "{text}");
+        assert_eq!(crate::refusal::classify(&text), ("store_in_use", true));
+
+        reader.execute_batch("ROLLBACK;").unwrap();
+        let (conn, _budget, version) = inspect_database_readonly(&dir, NAME).unwrap();
+        assert_eq!((rows(&conn), version), (1, 1));
+        assert_eq!(wal_bytes(&dir), 0);
     }
 }

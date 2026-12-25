@@ -371,7 +371,7 @@ fn configured_status_without_registry_refuses_without_initializing_or_leaking_pa
         assert!(output.stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "status unavailable: invalid store record; existing authority was not initialized or repaired\n"
+            "status unavailable: invalid store record; existing authority was not initialized or repaired; check store_dir and trusted_registry in the configuration, and use the newest work; if it refuses again, keep the store files as they are and report it\n"
         );
         assert_eq!(before, root.snapshot());
         assert_eq!(fs::read_to_string(&config_path).unwrap(), config);

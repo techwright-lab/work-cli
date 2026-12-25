@@ -60,8 +60,9 @@ pub(crate) fn begin_with_git(
         return Err(err("capture bridge unsupported"));
     }
     let checkout = uuid(&request.identity.checkout).map_err(|_| err("invalid checkout"))?;
-    let guard = crate::checkout_guard::CheckoutGuard::shared_known(config, checkout)
-        .map_err(|e| err(&e.to_string()))?;
+    let guard = db(crate::checkout_guard::CheckoutGuard::shared_known(
+        config, checkout,
+    ))?;
     let (mut store, lock) = crate::allocate::locked(config)?;
     db(guard.revalidate_under_lease(&store, &lock))?;
     // Exact retries confer no new grant and do not refresh activity or Git metadata.
@@ -127,8 +128,8 @@ pub(crate) fn command_with_git(
     match command {
         Command::Begin => {
             let request: AdoptedRequest = input()?;
-            let result =
-                begin_with_git(invocation, config, &request).map_err(|_| StoreError::Invalid)?;
+            let result = begin_with_git(invocation, config, &request)
+                .map_err(|e| e.downcast().unwrap_or(StoreError::Invalid))?;
             Ok(if result == BeginRun::Created {
                 "created"
             } else {

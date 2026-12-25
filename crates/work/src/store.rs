@@ -50,11 +50,87 @@ pub enum StoreError {
     // as `Database` does.
     #[error("store database failure")]
     CommitUncertain(#[source] rusqlite::Error),
-    /// An explicit checkpoint left WAL frames outside the database file.
-    #[error("store checkpoint incomplete")]
-    CheckpointIncomplete,
+    /// The files of a database pass the limit that Work reads. The text says
+    /// what to do, because `work status` refuses with it too.
+    #[error("{0}")]
+    TooLarge(StoreSize),
 }
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+impl StoreError {
+    /// What a person does after a read of the store refuses with this error;
+    /// none when the text of the error says it.
+    pub(crate) fn next_step(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::TooLarge(_) => return None,
+            Self::Unsafe => "check that store_dir, trusted_registry and roots in the configuration are those of this store, and that the store and registry folders (mode 0700) and their files (mode 0600) are yours",
+            Self::Invalid => "check store_dir and trusted_registry in the configuration, and use the newest work; if it refuses again, keep the store files as they are and report it",
+            Self::UpgradeRequired => "the next work start upgrades the store",
+            _ => "run the command again; if it refuses again, keep the store files as they are and report it with the output of work doctor",
+        })
+    }
+}
+
+/// The sizes of the files of one database, and the limit for their sum.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StoreSize {
+    pub file: String,
+    pub database_bytes: u64,
+    /// The write-ahead log, `-wal`.
+    pub log_bytes: u64,
+    /// The index of the log, `-shm`.
+    pub index_bytes: u64,
+    pub total_bytes: u64,
+    pub limit_bytes: u64,
+    pub used_percent: u64,
+}
+impl StoreSize {
+    pub(crate) fn measure(dir: &Path, name: &str) -> Result<Self> {
+        let sidecar = |suffix| match fs::symlink_metadata(dir.join(format!("{name}{suffix}"))) {
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
+        };
+        let database_bytes = fs::symlink_metadata(dir.join(name))?.len();
+        let (log_bytes, index_bytes) = (sidecar("-wal")?, sidecar("-shm")?);
+        let total_bytes = database_bytes
+            .saturating_add(log_bytes)
+            .saturating_add(index_bytes);
+        Ok(Self {
+            file: name.into(),
+            database_bytes,
+            log_bytes,
+            index_bytes,
+            total_bytes,
+            limit_bytes: REPORT_DATABASE_BYTES,
+            used_percent: total_bytes.saturating_mul(100) / REPORT_DATABASE_BYTES,
+        })
+    }
+    fn over_limit(&self) -> bool {
+        self.total_bytes > self.limit_bytes
+    }
+    /// Only macOS moves the log here; on Linux SQLite does, and keeps its file.
+    fn log_can_move(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.log_bytes > 0
+            && self.total_bytes - self.log_bytes <= self.limit_bytes
+    }
+}
+impl std::fmt::Display for StoreSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { file, .. } = self;
+        write!(
+            f,
+            "store too large: {file} has {} bytes, {file}-wal {} and {file}-shm {}, together {}; the limit is {}; ",
+            self.database_bytes, self.log_bytes, self.index_bytes, self.total_bytes, self.limit_bytes
+        )?;
+        if self.log_can_move() {
+            write!(f, "{file}-wal cannot move into {file} while another process uses the store: run the command again; if it refuses again, stop the process that lsof names for {file}")
+        } else {
+            write!(f, "no work command makes it smaller: keep the store files as they are and report these sizes at {}/issues", env!("CARGO_PKG_REPOSITORY"))
+        }
+    }
+}
 
 /// Ends a transaction so that a failed COMMIT stays distinguishable from an
 /// ordinary statement error.
@@ -337,6 +413,8 @@ mod darwin_admission_tests {
         assert!(matches!(private_dir(&authority), Err(StoreError::Unsafe)));
     }
 }
+/// How long an open waits for a lock of another process.
+const BUSY_WAIT: Duration = Duration::from_millis(500);
 fn database(dir: &Path, name: &str, pending: bool, initialize: bool) -> Result<Connection> {
     let path = dir.join(name);
     if !pending {
@@ -390,7 +468,7 @@ fn database(dir: &Path, name: &str, pending: bool, initialize: bool) -> Result<C
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
     )?;
-    conn.busy_timeout(Duration::from_millis(500))?;
+    conn.busy_timeout(BUSY_WAIT)?;
     #[cfg(target_os = "macos")]
     require_darwin_full_sync(&conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -415,11 +493,17 @@ fn database(dir: &Path, name: &str, pending: bool, initialize: bool) -> Result<C
     if mode != "wal" {
         return Err(StoreError::Unsafe);
     }
+    // A failed move refuses here, before the command has an effect. A move that
+    // another process holds up does not: the next mutable open tries again.
+    #[cfg(target_os = "macos")]
+    if StoreSize::measure(dir, name)?.log_bytes > DARWIN_LOG_BYTES {
+        move_log(&conn)?;
+    }
     Ok(conn)
 }
 
 // Every sync SQLite requests must be F_FULLFSYNC, and no checkpoint may run
-// where its result is discarded: automatic checkpoints are off, explicit ones
+// where its failure is discarded: automatic checkpoints are off, explicit ones
 // go through `checkpoint_checked`.
 #[cfg(target_os = "macos")]
 const DARWIN_FULL_SYNC: [(&str, i64); 3] = [
@@ -454,17 +538,14 @@ fn verify_pragmas(conn: &Connection, required: &[(&str, i64)]) -> Result<()> {
     Ok(())
 }
 
+/// A mutable open moves a log above this size into the database. It is where
+/// SQLite's own automatic checkpoint runs on Linux: 1000 frames of 4 KiB pages.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CheckpointMode {
-    Passive,
-    Truncate,
-}
-/// What SQLite reported for one explicit checkpoint, in WAL frames. A PASSIVE
-/// run stopped by a reader reports `busy == false` with `checkpointed < log`.
+const DARWIN_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What SQLite reported for one explicit checkpoint, in WAL frames. While
+/// another process runs a checkpoint, `busy` is true and the counts are 0.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub(crate) struct Checkpoint {
@@ -472,41 +553,61 @@ pub(crate) struct Checkpoint {
     pub(crate) log: u64,
     pub(crate) checkpointed: u64,
 }
-/// Runs one checkpoint and returns its result unjudged. A sync or I/O failure
-/// is an error; a connection that is not in WAL mode is refused.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn checkpoint_checked(conn: &Connection, mode: CheckpointMode) -> Result<Checkpoint> {
-    let (busy, log, checkpointed): (i64, i64, i64) = conn.query_row(
-        match mode {
-            CheckpointMode::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
-            CheckpointMode::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
-        },
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    match (u64::try_from(log), u64::try_from(checkpointed)) {
-        (Ok(log), Ok(checkpointed)) if matches!(busy, 0 | 1) && checkpointed <= log => {
-            Ok(Checkpoint {
-                busy: busy == 1,
-                log,
-                checkpointed,
-            })
-        }
+impl Checkpoint {
+    pub(crate) fn complete(self) -> bool {
+        !self.busy && self.checkpointed == self.log
+    }
+}
+/// Runs one TRUNCATE checkpoint and returns its result unjudged. A sync or I/O
+/// failure is an error; a connection that is not in WAL mode is refused.
+#[cfg(target_os = "macos")]
+pub(crate) fn checkpoint_checked(conn: &Connection) -> Result<Checkpoint> {
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    match (busy, u64::try_from(log), u64::try_from(checkpointed)) {
+        (0 | 1, Ok(log), Ok(checkpointed)) if checkpointed <= log => Ok(Checkpoint {
+            busy: busy == 1,
+            log,
+            checkpointed,
+        }),
+        // SQLite counts no frames when another process has the checkpoint lock.
+        (1, Err(_), Err(_)) => Ok(Checkpoint {
+            busy: true,
+            log: 0,
+            checkpointed: 0,
+        }),
         _ => Err(StoreError::Unsafe),
     }
 }
-// Open decision: which mode each commit point passes, how many frames may stay
-// behind a reader, and whether an incomplete checkpoint fails a command whose
-// effect already committed. Until those are decided every incomplete result
-// is a failure and no call site runs a checkpoint.
+/// Moves the log into the database and empties its file; false when another
+/// process held some of it back. The frames that stay are committed and synced
+/// in the log, so an incomplete move loses nothing and is no error.
+///
+/// TRUNCATE, because only it makes the file of the log smaller. It never waits:
+/// it holds the writer lock, and a wait for a reader would refuse other writers.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn require_complete_checkpoint(checkpoint: Checkpoint) -> Result<()> {
-    if checkpoint.busy || checkpoint.checkpointed != checkpoint.log {
-        return Err(StoreError::CheckpointIncomplete);
+fn move_log(conn: &Connection) -> Result<bool> {
+    conn.busy_timeout(Duration::ZERO)?;
+    let checkpoint = checkpoint_checked(conn);
+    conn.busy_timeout(BUSY_WAIT)?;
+    Ok(checkpoint?.complete())
+}
+/// Moves the log of a database that is above the limit, so that a store from
+/// a Work that never moved it opens again. Returns the sizes after it.
+#[cfg(target_os = "macos")]
+fn move_log_above_limit(dir: &Path, name: &str) -> Result<StoreSize> {
+    let start = Instant::now();
+    loop {
+        let moved = move_log(&database(dir, name, false, false)?)?;
+        let size = StoreSize::measure(dir, name)?;
+        if moved || !size.over_limit() || start.elapsed() >= BUSY_WAIT {
+            return Ok(size);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 // One actual open-file description per independent schema participant. Runtime
 // clones share ownership, not a path-based permission or a serialized proof.
@@ -1875,8 +1976,9 @@ fn initialization_database(
             // under actual init EX with ALL sidecars absent, inspect immutably.
             // Never ignore an existing WAL, and NEVER admit versioned data via
             // this branch: both native schema contents and cookies must be empty.
-            if fs::symlink_metadata(&path)?.len() > REPORT_DATABASE_BYTES {
-                return Err(StoreError::Unsafe);
+            let size = StoreSize::measure(dir, name)?;
+            if size.over_limit() {
+                return Err(StoreError::TooLarge(size));
             }
             let mut uri = String::from("file:");
             for byte in path.as_os_str().as_encoded_bytes() {
@@ -1972,10 +2074,6 @@ fn inspect_database_readonly(dir: &Path, name: &str) -> Result<(Connection, SqlB
     existing_directory(dir)?;
     let path = dir.join(name);
     check_file(&path)?;
-    let mut bytes = fs::symlink_metadata(&path)?.len();
-    if bytes > REPORT_DATABASE_BYTES {
-        return Err(StoreError::Unsafe);
-    }
     // SQLite WAL readers may create sidecars even with READONLY on the DB.
     // Require both pre-existing sidecars before opening a WAL database. Never
     // use immutable=1: that would silently ignore committed active WAL records.
@@ -1992,19 +2090,23 @@ fn inspect_database_readonly(dir: &Path, name: &str) -> Result<(Connection, SqlB
     for suffix in ["-wal", "-shm"] {
         let side = dir.join(format!("{name}{suffix}"));
         match fs::symlink_metadata(&side) {
-            Ok(m) => {
-                check_file(&side)?;
-                bytes = bytes.checked_add(m.len()).ok_or(StoreError::Unsafe)?;
-                if bytes > REPORT_DATABASE_BYTES {
-                    return Err(StoreError::Unsafe);
-                }
-            }
+            Ok(_) => check_file(&side)?,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
                     && header[18] != 2
                     && header[19] != 2 => {}
             _ => return Err(StoreError::Unsafe),
         }
+    }
+    let size = StoreSize::measure(dir, name)?;
+    #[cfg(target_os = "macos")]
+    let size = if size.over_limit() && size.log_can_move() {
+        move_log_above_limit(dir, name)?
+    } else {
+        size
+    };
+    if size.over_limit() {
+        return Err(StoreError::TooLarge(size));
     }
     let conn = Connection::open_with_flags(
         path,

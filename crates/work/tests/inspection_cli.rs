@@ -184,3 +184,79 @@ fn incomplete_json_has_nonzero_status() {
     assert_eq!(json["coverage"], "incomplete");
     assert_eq!(json["recorded"], false);
 }
+#[test]
+fn a_store_above_the_limit_is_named_with_its_sizes_by_each_command_that_prints_words() {
+    let f = fixture::ManagedFixture::new("sha1", "2");
+    let path = f.temp.path().join("config.toml");
+    let authority = f.temp.path().join("authority");
+    fs::write(
+        &path,
+        format!(
+            "store_dir = {authority:?}\ntrusted_registry = {:?}\nroots = [{:?}]\n",
+            f.temp.path().join("registry"),
+            f.root
+        ),
+    )
+    .unwrap();
+    let chain = f.temp.path().join("chain.json");
+    fs::write(&chain, r#"[{"kind":"executor","system":"test"}]"#).unwrap();
+    let id = f.allocation.checkout.to_string();
+    let run = uuid::Uuid::now_v7().to_string();
+    let declaration = serde_json::json!({
+        "operation": uuid::Uuid::now_v7(), "identity": {
+            "checkout": id, "group": uuid::Uuid::now_v7(), "run": run,
+            "run_ref": "root", "actor": "fixture", "parent_run_ref": null,
+            "execution_chain": [{"kind":"executor", "system":"test"}]
+        }, "source": "fixture", "session": "root-session", "agent": null
+    })
+    .to_string();
+    assert!(command(&path, &["inspect", &id]).status.success());
+    drop(f.store);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(authority.join("store.sqlite"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let stdin = f.temp.path().join("stdin");
+    fs::write(&stdin, declaration).unwrap();
+    let launch = [
+        "run",
+        &id,
+        "--run-id",
+        &run,
+        "--execution-chain",
+        chain.to_str().unwrap(),
+        "--",
+        "/bin/true",
+    ];
+    for args in [
+        &["inspect", &id][..],
+        &["inspect", &id, "--record"],
+        &["status", "--run", &run],
+        &["capture", "status", &run],
+        &["participant", "status", &run],
+        &["adopt", "status", &run],
+        &["adopt", "begin"],
+        &["recover", &run],
+        &launch,
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_work"))
+            .env_clear()
+            .env("WORK_CONFIG", &path)
+            .args(args)
+            .stdin(fs::File::open(&stdin).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stderr);
+        for part in [
+            "store too large: store.sqlite has 16777217 bytes",
+            "the limit is 16777216",
+            "keep the store files as they are",
+        ] {
+            assert!(text.contains(part), "{args:?}: {text}");
+        }
+    }
+}

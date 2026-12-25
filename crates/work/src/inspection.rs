@@ -5,7 +5,10 @@
 //! NOT descriptor-race-contained: postchecks cannot prevent raced device opens.
 //! Operation deadlines cannot interrupt a syscall stuck in the kernel.
 use crate::disposal::RawPath;
-use crate::{disposal::ValidatedPolicies, store::Store};
+use crate::{
+    disposal::ValidatedPolicies,
+    store::{Store, StoreError},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -279,23 +282,25 @@ pub(crate) fn configured_report(
     invocation: &crate::git::GitInvocation,
     checkout: Uuid,
     record: bool,
-) -> Result<InspectionReport, InspectionError> {
-    let document = crate::config::ConfigDocument::load().map_err(|_| InspectionError)?;
-    let config = document.authority().map_err(|_| InspectionError)?;
+) -> crate::store::Result<InspectionReport> {
+    let document = crate::config::ConfigDocument::load().map_err(|_| StoreError::Unsafe)?;
+    let config = document.authority().map_err(|_| StoreError::Unsafe)?;
     invocation
         .configure(config.git_path.clone())
-        .map_err(|_| InspectionError)?;
+        .map_err(|_| StoreError::Unsafe)?;
     let policies = document
         .inspection_policies()
-        .map_err(|_| InspectionError)?;
+        .map_err(|_| StoreError::Unsafe)?;
     let mut store = open_configured_store(&config)?;
     let (observation, receipt) = if record {
         let result =
-            receipts::inspect_and_record_with_git(invocation, &mut store, checkout, &policies)?;
+            receipts::inspect_and_record_with_git(invocation, &mut store, checkout, &policies)
+                .map_err(|_| StoreError::Unsafe)?;
         (result.observation, Some(result.receipt))
     } else {
         (
-            inspect_with_git(invocation, &mut store, checkout, &policies)?,
+            inspect_with_git(invocation, &mut store, checkout, &policies)
+                .map_err(|_| StoreError::Unsafe)?,
             None,
         )
     };
@@ -342,45 +347,40 @@ pub(crate) fn configured_report(
 // allocation.lock. Participating lifecycle writers never unlink this lock.
 // Retaining/rechecking its descriptor detects rebinding, but cannot prevent a
 // hostile unlink race from reaching the general opener's create(true) path.
-pub(super) fn open_configured_store(
-    config: &crate::config::Config,
-) -> Result<Store, InspectionError> {
+pub(super) fn open_configured_store(config: &crate::config::Config) -> crate::store::Result<Store> {
     use std::os::unix::fs::MetadataExt;
-    let registry = config.trusted_registry.as_deref().ok_or(InspectionError)?;
-    let directory = config.store_dir.as_deref().ok_or(InspectionError)?;
+    let registry = config
+        .trusted_registry
+        .as_deref()
+        .ok_or(StoreError::Unsafe)?;
+    let directory = config.store_dir.as_deref().ok_or(StoreError::Unsafe)?;
     // Validate existing directories, claims, database and schema without any
     // mutable opening. Drop its read transaction before subsequent file I/O.
-    let preflight = Store::open_existing_registered_readonly(registry, directory, &config.roots)
-        .map_err(|_| InspectionError)?;
+    let preflight = Store::open_existing_registered_readonly(registry, directory, &config.roots)?;
     let authority = std::sync::Arc::clone(preflight.authority_identity());
     let schema = preflight.schema_participation();
     drop(preflight);
-    let lock = crate::store::AuthorityIdentity::open_lock(directory, false)
-        .map_err(|_| InspectionError)?;
+    let lock = crate::store::AuthorityIdentity::open_lock(directory, false)?;
     let lock_identity = |metadata: std::fs::Metadata| {
         if !metadata.is_file()
             || metadata.nlink() != 1
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.mode() & 0o7777 != 0o600
         {
-            return Err(InspectionError);
+            return Err(StoreError::Unsafe);
         }
         Ok((metadata.dev(), metadata.ino()))
     };
-    let lock_id = lock_identity(lock.metadata().map_err(|_| InspectionError)?)?;
-    let store = Store::open_existing_registered_mut(registry, directory, &config.roots)
-        .map_err(|_| InspectionError)?;
+    let lock_id = lock_identity(lock.metadata()?)?;
+    let store = Store::open_existing_registered_mut(registry, directory, &config.roots)?;
     // The original FD remains live through the entire mutable open. The second
     // no-create open revalidates named ownership/type/mode/link/name binding.
-    let named = crate::store::AuthorityIdentity::open_lock(directory, false)
-        .map_err(|_| InspectionError)?;
-    let retained = lock_identity(lock.metadata().map_err(|_| InspectionError)?)?;
-    let current = lock_identity(named.metadata().map_err(|_| InspectionError)?)?;
+    let named = crate::store::AuthorityIdentity::open_lock(directory, false)?;
+    let retained = lock_identity(lock.metadata()?)?;
+    let current = lock_identity(named.metadata()?)?;
     let cached = store.authority_identity();
-    schema.revalidate().map_err(|_| InspectionError)?;
-    schema
-        .matches_authority(cached)
-        .map_err(|_| InspectionError)?;
+    schema.revalidate()?;
+    schema.matches_authority(cached)?;
     if retained != lock_id
         || current != lock_id
         || cached.lock_id != Some(lock_id)
@@ -389,7 +389,7 @@ pub(super) fn open_configured_store(
         || cached.directory_id != authority.directory_id
         || cached.database_id() != authority.database_id()
     {
-        return Err(InspectionError);
+        return Err(StoreError::Unsafe);
     }
     Ok(store)
 }
