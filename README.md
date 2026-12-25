@@ -587,7 +587,10 @@ behavior above.
 Work reads a store only while `store.sqlite`, its log `store.sqlite-wal` and the
 index `store.sqlite-shm` together have at most 16 MiB. `work doctor` shows the
 sizes, the limit and `used_percent` in `store_size`. Above the limit each command
-refuses with `store too large`, the three sizes, the limit and what to do.
+refuses. A command that refuses with words says `store too large`, the three
+sizes, the limit and what to do. The historical commands that print a JSON report
+(`verify-remote`, `audit-preservation`, `approve`, `prepare-recovery`, `retire`)
+give only a reason code; `work status` then says the rest.
 
 SQLite writes each change to the log first. On Linux, SQLite moves the log into
 `store.sqlite` by itself. On macOS, Work does it, with a full sync, before a

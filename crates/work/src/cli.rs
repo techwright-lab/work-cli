@@ -469,9 +469,10 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     eprintln!("capture held: authority schema upgrade required; result unknown");
                     std::process::exit(1);
                 }
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "capture held: invalid_metadata_or_existing_authority; result unknown"
+                        "capture held: {}; result unknown",
+                        size_or(&error, "invalid_metadata_or_existing_authority")
                     );
                     std::process::exit(1);
                 }
@@ -491,9 +492,10 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         std::process::exit(1);
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "participant refused: invalid_metadata_or_existing_authority; inspect explicit root/child context and current schema; no execution permission"
+                        "participant refused: {}; no execution permission",
+                        size_or(&error, "invalid_metadata_or_existing_authority; inspect explicit root/child context and current schema")
                     );
                     std::process::exit(1);
                 }
@@ -505,9 +507,13 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 .and_then(|config| crate::adopted::command_with_git(&invocation, &config, command));
             match result {
                 Ok(report) => println!("{report}"),
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "adopted declaration refused/unknown; inspect explicit IDs, existing authority and held lease; no runtime authority granted"
+                        "adopted declaration refused/unknown; {}; no runtime authority granted",
+                        size_or(
+                            &error,
+                            "inspect explicit IDs, existing authority and held lease"
+                        )
                     );
                     std::process::exit(1);
                 }
@@ -615,9 +621,10 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         std::process::exit(1);
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "inspection unavailable: invalid policy or existing authority; no deletion permission"
+                        "inspection unavailable: {}; no deletion permission",
+                        size_or(&error, "invalid policy or existing authority")
                     );
                     std::process::exit(1);
                 }
@@ -778,9 +785,14 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     );
                     std::process::exit(1);
                 }
-                Err(_) => {
+                Err(error) => {
+                    let other = "inspect lease and run journal";
+                    let cause = error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref())
+                        .map_or_else(|| other.into(), |error| size_or(error, other));
                     eprintln!(
-                        "run held/refused; inspect lease and run journal; retry only with the same --run-id; historical bindings cannot be restored"
+                        "run held/refused; {cause}; retry only with the same --run-id; historical bindings cannot be restored"
                     );
                     std::process::exit(1);
                 }
@@ -805,9 +817,10 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     eprintln!("historical status unknown: authority schema upgrade required");
                     std::process::exit(1);
                 }
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "historical status unknown: existing trusted authority unavailable or invalid"
+                        "historical status unknown: {}",
+                        size_or(&error, "existing trusted authority unavailable or invalid")
                     );
                     std::process::exit(1);
                 }
@@ -827,9 +840,13 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         std::process::exit(1);
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     eprintln!(
-                        "recovery held: existing trusted authority, schema or runtime unavailable; no launch, task completion or charge release"
+                        "recovery held: {}; no launch, task completion or charge release",
+                        size_or(
+                            &error,
+                            "existing trusted authority, schema or runtime unavailable"
+                        )
                     );
                     std::process::exit(1);
                 }
@@ -959,6 +976,15 @@ fn retire(invocation: &crate::git::GitInvocation, command: RetireCommand) {
     };
     if !ok {
         std::process::exit(1);
+    }
+}
+
+/// The text of a refusal for size, which says what to do; `other` for each
+/// other error, because these commands do not print its cause.
+fn size_or(error: &crate::store::StoreError, other: &str) -> String {
+    match error {
+        crate::store::StoreError::TooLarge(_) => error.to_string(),
+        _ => other.into(),
     }
 }
 
