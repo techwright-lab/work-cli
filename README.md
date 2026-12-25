@@ -575,11 +575,29 @@ behavior above.
   (`refused`), `reason_code`, `reason` (the stderr text), `retry`, `operation`
   (for `start`), and `checkouts` (the
   charged checkouts, for `capacity`). `retry` is `true` when the same command
-  can succeed later with no other change. The codes are `locked`, `in_flight`
-  and `changed` (retry), and `not_found`, `unfinished`, `capacity`, `dirty`,
+  can succeed later with no other change. The codes are `locked`, `in_flight`,
+  `store_in_use` and `changed` (retry), and `store_too_large`, `not_found`,
+  `unfinished`, `capacity`, `dirty`,
   `private_git`, `not_checkout`, `inspection_incomplete`, `outcome_unknown`,
   `collision`, `invalid_request`, `repository`, `config`, `outcome_conflict`
   and `held` (any other refusal).
+
+## Store size
+
+Work reads a store only while `store.sqlite`, its log `store.sqlite-wal` and the
+index `store.sqlite-shm` together have at most 16 MiB. `work doctor` shows the
+sizes, the limit and `used_percent` in `store_size`. Above the limit each command
+refuses with `store too large`, the three sizes, the limit and what to do.
+
+SQLite writes each change to the log first. On Linux, SQLite moves the log into
+`store.sqlite` by itself. On macOS, Work does it, with a full sync, before a
+command writes and only when the log is above 4 MiB. When another process uses
+the store at that time, the command continues and a later one moves the log. A
+store that is above the limit because of its log is moved by the first command
+that reads it, also `status` and `doctor`; its records do not change.
+
+The events of the store are never deleted, so `store.sqlite` itself grows with
+use, and no work command makes it smaller.
 
 ## Existing installations
 
