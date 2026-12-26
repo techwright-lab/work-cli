@@ -150,7 +150,8 @@ fn the_history_of_a_released_start_leaves_too() {
 
 #[test]
 fn events_of_an_older_work_without_a_time_are_as_old_as_the_next_that_has_one() {
-    let history = history(2);
+    let (history, first) = LongHistory::one();
+    history.copy(&first, &[ago(10), ago(9)], Shape::Valid);
     let ids = checkouts(&history);
     let untime = |id: Uuid| {
         history.sql().execute("UPDATE outbox SET payload=json_remove(payload,'$.at') WHERE json_extract(payload,'$.checkout')=?1", [id.to_string()]).unwrap()
@@ -162,13 +163,13 @@ fn events_of_an_older_work_without_a_time_are_as_old_as_the_next_that_has_one() 
         "no later event shows that the last is old"
     );
     assert_eq!(checkouts(&history)[0], ids[1]);
-    let first = everything(&history).len();
+    let rows = everything(&history).len();
     history
         .sql()
         .execute("INSERT INTO outbox(version,payload) VALUES(1,json_object('type','reserved','at','2026-01-01T00:00:00.000Z'))", [])
         .unwrap();
     assert_eq!(drain(&history), 1);
-    assert_eq!(everything(&history).len(), first);
+    assert_eq!(everything(&history).len(), rows);
 }
 
 #[test]

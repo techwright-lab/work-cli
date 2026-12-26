@@ -220,12 +220,17 @@ fn retired(conn: &Connection, cutoff: SystemTime) -> Result<Vec<(Uuid, PathBuf)>
 }
 
 /// The records prove that the removal, or the release of a held start, is
-/// complete. A record that does not parse proves nothing, and stays.
+/// complete. A record that does not parse proves nothing, and stays. No record is
+/// there when a step of another command took the checkout after `retired`.
 fn complete(conn: &Connection, checkout: Uuid) -> Result<bool> {
     match crate::finish::outcome(conn, checkout) {
         Ok(Some(_)) => Ok(true),
         Ok(None) => Ok(crate::inspection::removal::released_history(conn, checkout)),
-        Err(StoreError::Invalid | StoreError::Conflict) => Ok(false),
+        Err(
+            StoreError::Invalid
+            | StoreError::Conflict
+            | StoreError::Database(rusqlite::Error::QueryReturnedNoRows),
+        ) => Ok(false),
         Err(error) => Err(error),
     }
 }

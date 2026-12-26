@@ -2455,7 +2455,7 @@ const HISTORY_INDEXES: [(&str, &str); 4] = [
 ];
 /// An index is missing, and the file has room: the indexes take less than a
 /// quarter of it. A store with no room stays as it is, because each command
-/// refuses a store above the limit and nothing makes it smaller.
+/// refuses a store above the limit; the archive can make room later.
 fn can_add_history_indexes(dir: &Path, conn: &Connection) -> Result<bool> {
     let mut missing = false;
     for (name, _) in HISTORY_INDEXES {

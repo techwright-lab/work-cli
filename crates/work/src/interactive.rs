@@ -225,10 +225,9 @@ pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
     }
     let store = open(config)?;
     // The read-only store keeps one snapshot. The times and the rows take their
-    // own SQL phases, and
-    // the reads of each checkout take their own, as finish and remove take for
-    // one checkout: those reads scan the outbox, so one phase for every
-    // checkout grows with checkouts times events and exceeds its budget.
+    // own SQL phases, and the reads of each checkout take their own, as finish
+    // and remove take for one checkout: those reads scan the outbox, so one phase
+    // for every checkout grows with checkouts times events and exceeds its budget.
     let mut times = times(&store)?;
     let rows = {
         let _phase = store.sql_phase();
@@ -337,9 +336,9 @@ pub(crate) struct Events {
 const MAX_EVENT_BYTES: i64 = 1024 * 1024;
 
 /// Read the outbox events after `after`, oldest first, also those that are in the
-/// archive. Reading does not
-/// acknowledge or delete an event. Each event has `sequence`, `at` (null when
-/// the event is older than the time field) and the fields of its type.
+/// archive. Reading does not acknowledge or delete an event. Each event has
+/// `sequence`, `at` (null when the event is older than the time field) and the
+/// fields of its type.
 pub(crate) fn events(config: &Config, after: i64, limit: usize) -> Result<Events> {
     let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
     let mut page = Events {

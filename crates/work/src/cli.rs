@@ -271,10 +271,16 @@ fn not_found() -> String {
 fn trim_history() {
     let trimmed = Config::load()
         .map_err(|e| e.to_string())
-        .and_then(|config| crate::archive::trim(&config).map_err(|e| e.to_string()));
+        .and_then(|config| {
+            crate::archive::trim(&config).map_err(|e| match e {
+                crate::store::StoreError::Io(e) => e.to_string(),
+                e => e.to_string(),
+            })
+        });
     if let Err(reason) = trimmed {
         eprintln!(
-            "old history of the store not archived: {reason}; this command is complete, and a later one tries again"
+            "old history of the store not archived in {}: {reason}; this command is complete, and a later one tries again",
+            crate::archive::FILE
         );
     }
 }
