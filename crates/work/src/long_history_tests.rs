@@ -8,7 +8,11 @@ use crate::{
     store::phase_steps,
 };
 use rusqlite::{types::Value, Connection};
-use std::path::{Path, PathBuf};
+use sha2::Digest;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 use uuid::Uuid;
 
 /// The checkouts of the store that refused each start, one of them live.
@@ -36,25 +40,52 @@ fn git(path: &Path, args: &[&str]) {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// The receipt of a finish with the digest of another allocation record.
+fn receipt(receipt: &Value, digest: &[u8; 32]) -> String {
+    let Value::Text(receipt) = receipt else {
+        panic!("{receipt:?}")
+    };
+    let mut receipt: serde_json::Value = serde_json::from_str(receipt).unwrap();
+    receipt["allocation_digest"] = serde_json::to_value(digest).unwrap();
+    receipt.to_string()
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Rows {
+pub(crate) enum Rows {
     /// The size that Work wrote.
     Whole,
+    /// The same, and each copy passes the checks of Work: it keeps the task and
+    /// the repository of its record, and its events have the time of its end.
+    Valid,
     /// The same number of checkouts and events with short records, and no
     /// allocation or receipt. Whole rows of this many checkouts pass the 16 MiB
     /// that Work reads.
     Short,
 }
 
-struct LongHistory {
-    temp: tempfile::TempDir,
+pub(crate) struct LongHistory {
+    pub(crate) temp: tempfile::TempDir,
     repositories: Vec<PathBuf>,
+}
+
+/// A UUIDv7 of `time`.
+pub(crate) fn uuid_of(time: SystemTime) -> Uuid {
+    let millis = time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let random = Uuid::now_v7().into_bytes()[6..].try_into().unwrap();
+    uuid::Builder::from_unix_timestamp_millis(millis.as_millis() as u64, &random).into_uuid()
 }
 
 impl LongHistory {
     /// One checkout is started, finished and removed by Work. Its rows are then
     /// copied, with new IDs, until the store has `checkouts` of them.
     fn new(checkouts: usize, rows: Rows) -> Self {
+        let (history, first) = Self::one();
+        history.copy(&first, &vec![SystemTime::now(); checkouts - 1], rows);
+        history
+    }
+
+    /// One checkout that Work started, finished and removed.
+    pub(crate) fn one() -> (Self, Allocation) {
         let mut history = Self {
             temp: tempfile::tempdir().unwrap(),
             repositories: Vec::new(),
@@ -66,8 +97,7 @@ impl LongHistory {
         let first = history.start(0, "first").unwrap();
         history.finish(&first);
         history.remove(&first);
-        history.copy(&first, checkouts - 1, rows);
-        history
+        (history, first)
     }
 
     fn add_repository(&mut self) {
@@ -84,7 +114,7 @@ impl LongHistory {
         self.repositories.push(repository);
     }
 
-    fn config(&self) -> Config {
+    pub(crate) fn config(&self) -> Config {
         let path = |name| self.temp.path().join(name);
         Config::from_text(&format!(
             "store_dir = {:?}\ntrusted_registry = {:?}\nroots = [{:?}]\nrepositories = {:?}\n[allocation]\nrepository_limit = 10\nowner_limit = 10\nfloor_bytes = 0\nwarn_bytes = 0\n",
@@ -93,7 +123,7 @@ impl LongHistory {
         .unwrap()
     }
 
-    fn start(&self, repository: usize, task: &str) -> std::io::Result<Allocation> {
+    pub(crate) fn start(&self, repository: usize, task: &str) -> std::io::Result<Allocation> {
         start(
             &self.config(),
             Start {
@@ -113,7 +143,7 @@ impl LongHistory {
         )
     }
 
-    fn finish(&self, allocation: &Allocation) {
+    pub(crate) fn finish(&self, allocation: &Allocation) {
         finish(&self.config(), allocation.checkout).unwrap();
     }
 
@@ -129,12 +159,12 @@ impl LongHistory {
         )
     }
 
-    fn remove(&self, allocation: &Allocation) {
+    pub(crate) fn remove(&self, allocation: &Allocation) {
         assert_eq!(self.try_remove(allocation).unwrap().outcome, "removed");
     }
 
     /// The store file. The log and its index stay: a read-only open needs them.
-    fn sql(&self) -> Connection {
+    pub(crate) fn sql(&self) -> Connection {
         let conn = Connection::open(self.temp.path().join("private/store.sqlite")).unwrap();
         conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -144,12 +174,26 @@ impl LongHistory {
         conn
     }
 
-    fn copy(&self, of: &Allocation, copies: usize, shape: Rows) {
+    /// Copies the rows of `of` for a checkout that ended at each time of `ends`,
+    /// half an hour after its start.
+    pub(crate) fn copy(&self, of: &Allocation, ends: &[SystemTime], shape: Rows) {
         let mut conn = self.sql();
         let tx = conn.transaction().unwrap();
+        let only = |table: &str| {
+            let key = match table {
+                "checkouts" => "id",
+                "allocations" | "task_finishes" => "checkout",
+                "outbox" => "json_extract(payload,'$.checkout')",
+                _ => return String::new(),
+            };
+            format!(" WHERE {key}='{}'", of.checkout)
+        };
         let rows = |table: &str, columns: &str| -> Vec<Vec<Value>> {
             let mut statement = tx
-                .prepare(&format!("SELECT {columns} FROM {table}"))
+                .prepare(&format!(
+                    "SELECT {columns} FROM {table}{} ORDER BY rowid",
+                    only(table)
+                ))
                 .unwrap();
             let columns = statement.column_count();
             let rows = statement
@@ -170,23 +214,31 @@ impl LongHistory {
         }
         let tables = TABLES
             .into_iter()
-            .filter(|(table, _)| shape == Rows::Whole || matches!(*table, "checkouts" | "outbox"))
+            .filter(|(table, _)| shape != Rows::Short || matches!(*table, "checkouts" | "outbox"))
             .map(|(table, columns)| (table, columns, rows(table, columns)))
             .collect::<Vec<_>>();
         let id = |sql: &str| tx.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
         let ids = [
             of.checkout.to_string(),
             of.request.operation.to_string(),
-            id("SELECT operation FROM task_finishes"),
-            id("SELECT json_extract(payload,'$.operation') FROM outbox WHERE json_extract(payload,'$.type')='interactive_removal'"),
+            id(&format!("SELECT operation FROM task_finishes{}", only("task_finishes"))),
+            id(&format!("SELECT json_extract(payload,'$.operation') FROM outbox{} AND json_extract(payload,'$.type')='interactive_removal'", only("outbox"))),
         ];
-        for copy in 0..copies {
-            let new = ids.each_ref().map(|_| Uuid::now_v7().to_string());
+        let record = id(&format!(
+            "SELECT record FROM allocations{}",
+            only("allocations")
+        ));
+        for (copy, end) in ends.iter().enumerate() {
+            let start = *end - Duration::from_secs(30 * 60);
+            let new = ids.each_ref().map(|_| uuid_of(start).to_string());
+            let at = chrono::DateTime::<chrono::Utc>::from(*end)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let renamed = |text: &str| {
                 ids.iter()
                     .zip(&new)
                     .fold(text.to_owned(), |text, (old, new)| text.replace(old, new))
             };
+            let digest = <[u8; 32]>::from(sha2::Sha256::digest(renamed(&record)));
             for (table, columns, rows) in &tables {
                 let marks = vec!["?"; columns.split(',').count()].join(",");
                 let mut insert = tx
@@ -200,7 +252,19 @@ impl LongHistory {
                             other => other.clone(),
                         })
                         .collect();
-                    if *table == "checkouts" {
+                    if shape == Rows::Valid {
+                        if *table == "outbox" {
+                            let Value::Text(payload) = &mut row[1] else {
+                                panic!("{row:?}")
+                            };
+                            let untimed = crate::events::untimed(payload);
+                            *payload =
+                                format!("{},\"at\":\"{at}\"}}", untimed.strip_suffix('}').unwrap());
+                        }
+                        if *table == "task_finishes" {
+                            row[2] = Value::Text(receipt(&row[2], &digest));
+                        }
+                    } else if *table == "checkouts" {
                         row[3] = Value::Text(commons[copy % commons.len()].clone());
                         row[5] = Value::Text(format!("task-{copy}"));
                     }
@@ -256,7 +320,7 @@ impl LongHistory {
 
 /// Runs one command and shows its largest phases. No budgeted phase may come
 /// near the 200,000 steps of the budget, whatever the length of the history.
-fn cheap<T>(checkouts: usize, name: &str, run: impl FnOnce() -> T) -> T {
+pub(crate) fn cheap<T>(checkouts: usize, name: &str, run: impl FnOnce() -> T) -> T {
     let (result, mut phases) = phase_steps::record(run);
     phases.sort_by_key(|phase| std::cmp::Reverse(phase.steps));
     for phase in phases.iter().take(5) {

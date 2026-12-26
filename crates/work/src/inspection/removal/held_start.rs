@@ -144,6 +144,11 @@ fn history(conn: &rusqlite::Connection, checkout: Uuid) -> Result<History> {
         _ => Err(other("no recorded hold".into())),
     }
 }
+/// Whether the history of the checkout is that of a held start whose release is
+/// recorded. A history that cannot be read proves no release.
+pub(crate) fn released_history(conn: &rusqlite::Connection, checkout: Uuid) -> bool {
+    matches!(history(conn, checkout), Ok(History::Released))
+}
 /// Whether the folder that the failed start left, `current` (the checkout of
 /// the record, see `own_checkout`), holds no work. Its head is the base commit.
 /// Nothing was done in it: no per-worktree ref, no other file in its private
