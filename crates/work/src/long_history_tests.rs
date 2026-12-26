@@ -117,8 +117,8 @@ impl LongHistory {
         finish(&self.config(), allocation.checkout).unwrap();
     }
 
-    fn remove(&self, allocation: &Allocation) {
-        let report = removal::command(
+    fn try_remove(&self, allocation: &Allocation) -> Result<removal::Report, String> {
+        removal::command(
             &crate::git::GitInvocation::new(None, None),
             &self.config(),
             allocation.checkout,
@@ -127,8 +127,10 @@ impl LongHistory {
                 ..Options::default()
             },
         )
-        .unwrap();
-        assert_eq!(report.outcome, "removed");
+    }
+
+    fn remove(&self, allocation: &Allocation) {
+        assert_eq!(self.try_remove(allocation).unwrap().outcome, "removed");
     }
 
     /// The store file. The log and its index stay: a read-only open needs them.
@@ -332,19 +334,26 @@ fn a_store_with_no_room_for_the_indexes_stays_within_the_limit() {
 }
 
 #[test]
-fn a_start_that_the_budget_stops_says_so_and_passes_when_the_store_is_free() {
+fn a_command_that_the_budget_stops_says_so_and_passes_when_the_store_is_free() {
+    const STOPPED: &str = "store SQL budget reached: Work stopped a read or write of the store that passed 200000 SQL steps or 500 ms";
     let mut history = LongHistory::new(3 * CHECKOUTS, Rows::Short);
+    let known = history.start(0, "known").unwrap();
     history.drop_indexes();
     history.add_repository();
     // Another command has the store open, so the indexes must wait.
     let other = crate::interactive::open(&history.config()).unwrap();
     let error = history.start(REPOSITORIES, "new").unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "store SQL budget reached: Work stopped a read or write of the store that passed 200000 SQL steps or 500 ms"
-    );
+    assert_eq!(error.to_string(), STOPPED);
+    let error = finish(&history.config(), known.checkout).unwrap_err();
+    assert_eq!(error.to_string(), STOPPED);
     assert_eq!(history.indexes(), 0);
     drop(other);
     history.start(REPOSITORIES, "new").unwrap();
     assert_eq!(history.indexes(), 4);
+    history.finish(&known);
+    // A removal adds no index.
+    history.drop_indexes();
+    assert_eq!(history.try_remove(&known).err().unwrap(), STOPPED);
+    drop(crate::allocate::locked(&history.config()).unwrap());
+    history.remove(&known);
 }

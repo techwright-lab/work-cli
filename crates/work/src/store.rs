@@ -1743,7 +1743,9 @@ impl Store {
         }
         initialization_boundary("initialized");
         initialization.revalidate()?;
-        add_history_indexes(&dir, &conn, &budget)?;
+        if can_add_history_indexes(&dir, &conn)? {
+            add_history_indexes(&conn, &budget)?;
+        }
         drop(conn);
         drop(reg);
         drop(guards);
@@ -2318,7 +2320,7 @@ fn current_authority_with_indexes(
 ) -> Result<ExistingAuthority> {
     let open = || existing_authority_for_open(registry, dir, managed, true, true);
     let current = open()?;
-    if has_history_indexes(&current.1)? {
+    if !can_add_history_indexes(dir, &current.1)? {
         return Ok(current);
     }
     drop(current);
@@ -2330,7 +2332,7 @@ fn current_authority_with_indexes(
             let conn = database(dir, "store.sqlite", false, false)?;
             let budget = SqlBudget::install(&conn)?;
             initialization.revalidate()?;
-            add_history_indexes(dir, &conn, &budget)?;
+            add_history_indexes(&conn, &budget)?;
         }
         Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Err(error) => return Err(error),
@@ -2451,28 +2453,25 @@ const HISTORY_INDEXES: [(&str, &str); 4] = [
         "checkouts(actor,task,repository,owner) WHERE state!='retired'",
     ),
 ];
-fn has_history_indexes(conn: &Connection) -> Result<bool> {
+/// An index is missing, and the file has room: the indexes take less than a
+/// quarter of it. A store with no room stays as it is, because each command
+/// refuses a store above the limit and nothing makes it smaller.
+fn can_add_history_indexes(dir: &Path, conn: &Connection) -> Result<bool> {
+    let mut missing = false;
     for (name, _) in HISTORY_INDEXES {
         let found: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='index')",
             [name],
             |r| r.get(0),
         )?;
-        if !found {
-            return Ok(false);
-        }
+        missing |= !found;
     }
-    Ok(true)
+    let size = StoreSize::measure(dir, "store.sqlite")?;
+    Ok(missing && size.total_bytes + size.database_bytes / 4 <= size.limit_bytes)
 }
 /// Each index is its own transaction: one that is missing after a crash is added
-/// by the next open. The indexes take less than a quarter of the file. A store
-/// that has no room for them stays as it is, because each command refuses a store
-/// above the limit and nothing makes it smaller.
-fn add_history_indexes(dir: &Path, conn: &Connection, budget: &SqlBudget) -> Result<()> {
-    let size = StoreSize::measure(dir, "store.sqlite")?;
-    if size.total_bytes + size.database_bytes / 4 > size.limit_bytes {
-        return Ok(());
-    }
+/// by the next open.
+fn add_history_indexes(conn: &Connection, budget: &SqlBudget) -> Result<()> {
     for (name, on) in HISTORY_INDEXES {
         let _phase = budget.enter_file_pass();
         conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {on}"))?;
