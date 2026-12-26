@@ -82,13 +82,30 @@ pub(crate) fn db<T>(r: crate::store::Result<T>) -> io::Result<T> {
     })
 }
 pub(crate) fn sql<T>(r: rusqlite::Result<T>) -> io::Result<T> {
-    r.map_err(|e| err(&e.to_string()))
+    r.map_err(sql_error)
+}
+/// A stop by the SQL budget keeps its type, so that each caller can say it.
+fn sql_error(e: rusqlite::Error) -> io::Error {
+    if crate::store::budget_stopped(&e) {
+        io::Error::other(crate::store::StoreError::Database(e))
+    } else {
+        err(&e.to_string())
+    }
+}
+/// The error of an allocation step for a caller that names no other cause than
+/// a stop by the SQL budget.
+pub(crate) fn budget_stop_or_invalid(e: io::Error) -> crate::store::StoreError {
+    use crate::store::StoreError;
+    match e.into_inner().map(|e| e.downcast::<StoreError>()) {
+        Some(Ok(e)) if e.is_budget_stop() => *e,
+        _ => StoreError::Invalid,
+    }
 }
 // Open decision: the public wording of an uncertain commit. Until it is made a
 // failed COMMIT on these paths prints the SQLite text it always printed.
 pub(crate) fn commit(tx: rusqlite::Transaction<'_>) -> io::Result<()> {
     crate::store::commit(tx).map_err(|e| match e {
-        crate::store::StoreError::CommitUncertain(source) => err(&source.to_string()),
+        crate::store::StoreError::CommitUncertain(source) => sql_error(source),
         other => io::Error::other(other),
     })
 }

@@ -480,7 +480,7 @@ fn finish_internal(
                     if e.kind() == std::io::ErrorKind::WouldBlock {
                         StoreError::Io(e)
                     } else {
-                        StoreError::Invalid
+                        allocate::budget_stop_or_invalid(e)
                     }
                 },
             )?,
@@ -920,7 +920,7 @@ fn prepare(
         proof.allocation()
     } else {
         allocate::verified_checkout_under_lease(store, physical.ok_or(StoreError::Invalid)?, lease)
-            .map_err(|_| StoreError::Invalid)?
+            .map_err(allocate::budget_stop_or_invalid)?
     };
     let operation = Uuid::now_v7();
     #[cfg(test)]

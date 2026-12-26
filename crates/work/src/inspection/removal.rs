@@ -8,8 +8,20 @@ use crate::{
 };
 use serde::Serialize;
 type Result<T> = std::result::Result<T, String>;
-fn checked<T, E: std::fmt::Debug>(r: std::result::Result<T, E>) -> Result<T> {
-    r.map_err(|e| format!("{e:?}"))
+fn checked<T, E: std::fmt::Debug + 'static>(r: std::result::Result<T, E>) -> Result<T> {
+    r.map_err(|e| budget_stop(&e).unwrap_or_else(|| format!("{e:?}")))
+}
+/// The text of a stop by the SQL budget, for the errors that can hold one.
+fn budget_stop(e: &dyn std::any::Any) -> Option<String> {
+    use crate::store::StoreError;
+    if let Some(e) = e.downcast_ref::<rusqlite::Error>() {
+        return crate::store::budget_stopped(e).then(|| crate::store::database_failure(e).into());
+    }
+    let e = match e.downcast_ref::<std::io::Error>() {
+        Some(e) => e.get_ref()?.downcast_ref::<StoreError>(),
+        None => e.downcast_ref::<StoreError>(),
+    }?;
+    e.is_budget_stop().then(|| e.to_string())
 }
 /// The refusal for a store or repository lock of another Work command. The
 /// CLI waits on it: it is returned only before this removal writes anything.

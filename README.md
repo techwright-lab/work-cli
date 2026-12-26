@@ -603,6 +603,15 @@ that reads it, also `status` and `doctor`; its records do not change.
 The events of the store are never deleted, so `store.sqlite` itself grows with
 use, and no work command makes it smaller.
 
+Each group of reads and writes of the store has a budget of 200,000 SQL steps and
+500 ms. The check of the whole file at each open has only the time limit. A
+command that the budget stops says `store SQL budget reached`. Four indexes keep
+the reads of `start`, `finish` and `remove` short whatever the length of the
+history. The first `start` or `finish` adds them to a store of an older Work,
+when no other command has the store open and the file has room for them. They
+change no record and not the schema version, so an older Work still uses the
+store.
+
 ## Existing installations
 
 Schema-17 state and historical commands remain available. Run a historical
