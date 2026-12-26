@@ -93,6 +93,13 @@ that record: their `work status` then stops with "invalid store record" for the
 whole store. Roll back to an older binary only before the first
 `--delete-ignored` removal; after it, keep v0.4.11 or later.
 
+The version after v0.4.14 moves old history from the store to
+`store.archive.jsonl` beside it. The store keeps schema 17, and v0.4.13 and
+v0.4.14 use it as before. They do not read the archive: their `work events` omits
+the archived events, and their `work start` does not know an archived
+`--operation`. They archive nothing, so the store grows again. Keep the archive
+with the store for the next update.
+
 ## Install the agent skill directly from the binary
 
 After installing the v0.2.0+ executable, choose one registration command:

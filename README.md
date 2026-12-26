@@ -569,7 +569,8 @@ behavior above.
   `at` (the UTC time, for example `2026-11-29T05:21:25.123Z`; `null` for an
   event that an older Work wrote), `type`, and the fields of its type. Give
   `last` as the next `--after`. Reading does not acknowledge or delete an
-  event.
+  event. The events of an archived checkout (see [Store size](#store-size)) are
+  in the output too.
 - When `start`, `finish` or `remove` refuses, it exits 1, keeps the text on
   stderr, and prints one JSON line on stdout: `command`, `outcome`
   (`refused`), `reason_code`, `reason` (the stderr text), `retry`, `operation`
@@ -600,8 +601,30 @@ the store at that time, the command continues and a later one moves the log. A
 store that is above the limit because of its log is moved by the first command
 that reads it, also `status` and `doctor`; its records do not change.
 
-The events of the store are never deleted, so `store.sqlite` itself grows with
-use, and no work command makes it smaller.
+The history of old checkouts leaves the store by itself. After a `start`, a
+`finish` or a `remove --confirm-stopped`, Work moves the rows of at most 16
+checkouts to `store.archive.jsonl` in the store folder. A checkout leaves when
+its removal is complete for three days. It stays when it is live or held, when
+its removal is not complete, when it has a historical run or a quarantine, when
+its folder is on disk again, when another command uses it, or when the store has
+a consumer that acknowledges events and has not acknowledged each of its events.
+When half of `store.sqlite` is free after that, Work writes the file again
+without the free part.
+
+The archive has one line of JSON for each checkout: `checkout`, `archived_at`,
+and in `rows` each row of the store with each column. Work syncs the line before
+it deletes the rows. To read the history of one checkout:
+
+```sh
+grep '"checkout":"UUID"' store.archive.jsonl | jq '.rows.outbox[].payload | fromjson'
+```
+
+Keep the archive beside its store and do not change it: `work events` reads it,
+and `start` refuses an `--operation` that is in it. When Work cannot write the
+archive, the rows stay in the store and the command itself is complete. It says
+`old history of the store not archived` and why on stderr, and the next command
+tries again. An archived checkout is not in `work status`, and `finish` and
+`remove` say that no checkout matches it.
 
 Each group of reads and writes of the store has a budget of 200,000 SQL steps and
 500 ms. The check of the whole file at each open has only the time limit. A
@@ -621,7 +644,8 @@ is required. Use this version consistently for an authority while removing
 checkouts; older binaries do not understand the new removal events.
 
 The durable removal journal uses append-only lifecycle events in the existing
-outbox. Acknowledging events does not delete them. Keep that journal with the
-store; do not prune it independently.
+outbox. Acknowledging events does not delete them. Keep that journal and its
+archive with the store; do not prune them. Work itself archives the old history
+(see [Store size](#store-size)).
 
 Apache-2.0. See [LICENSE](LICENSE).
