@@ -10,10 +10,14 @@ fn ago(days: u32) -> SystemTime {
 fn archive_of(history: &LongHistory) -> PathBuf {
     history.temp.path().join("private").join(FILE)
 }
-/// `old` checkouts that ended ten days ago, beside one that ended now.
+/// `old` checkouts that ended ten days ago, a second apart so that their IDs sort
+/// as their events, beside one that ended now.
 fn history(old: usize) -> LongHistory {
     let (history, first) = LongHistory::one();
-    history.copy(&first, &vec![ago(10); old], Shape::Valid);
+    let ends: Vec<_> = (0..old as u64)
+        .map(|n| ago(10) + Duration::from_secs(n))
+        .collect();
+    history.copy(&first, &ends, Shape::Valid);
     history
 }
 /// Trims until nothing leaves; how many left.
