@@ -472,7 +472,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Err(error) => {
                     eprintln!(
                         "capture held: {}; result unknown",
-                        size_or(&error, "invalid_metadata_or_existing_authority")
+                        limit_or(&error, "invalid_metadata_or_existing_authority")
                     );
                     std::process::exit(1);
                 }
@@ -495,7 +495,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Err(error) => {
                     eprintln!(
                         "participant refused: {}; no execution permission",
-                        size_or(&error, "invalid_metadata_or_existing_authority; inspect explicit root/child context and current schema")
+                        limit_or(&error, "invalid_metadata_or_existing_authority; inspect explicit root/child context and current schema")
                     );
                     std::process::exit(1);
                 }
@@ -510,7 +510,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Err(error) => {
                     eprintln!(
                         "adopted declaration refused/unknown; {}; no runtime authority granted",
-                        size_or(
+                        limit_or(
                             &error,
                             "inspect explicit IDs, existing authority and held lease"
                         )
@@ -624,7 +624,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Err(error) => {
                     eprintln!(
                         "inspection unavailable: {}; no deletion permission",
-                        size_or(&error, "invalid policy or existing authority")
+                        limit_or(&error, "invalid policy or existing authority")
                     );
                     std::process::exit(1);
                 }
@@ -749,7 +749,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         crate::store::StoreError::OperationsInFlight => {
                             "finish refused: checkout operations in flight; tree and charge retained".into()
                         }
-                        crate::store::StoreError::TooLarge(_) => {
+                        e if says_limit(e) => {
                             format!("finish refused: {error}; tree and charge retained")
                         }
                         _ => "finish refused: invalid existing authority, identity or writer context; tree and charge retained; work status says more".into(),
@@ -790,7 +790,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     let cause = error
                         .get_ref()
                         .and_then(|e| e.downcast_ref())
-                        .map_or_else(|| other.into(), |error| size_or(error, other));
+                        .map_or_else(|| other.into(), |error| limit_or(error, other));
                     eprintln!(
                         "run held/refused; {cause}; retry only with the same --run-id; historical bindings cannot be restored"
                     );
@@ -820,7 +820,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Err(error) => {
                     eprintln!(
                         "historical status unknown: {}",
-                        size_or(&error, "existing trusted authority unavailable or invalid")
+                        limit_or(&error, "existing trusted authority unavailable or invalid")
                     );
                     std::process::exit(1);
                 }
@@ -843,7 +843,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 Err(error) => {
                     eprintln!(
                         "recovery held: {}; no launch, task completion or charge release",
-                        size_or(
+                        limit_or(
                             &error,
                             "existing trusted authority, schema or runtime unavailable"
                         )
@@ -979,12 +979,17 @@ fn retire(invocation: &crate::git::GitInvocation, command: RetireCommand) {
     }
 }
 
-/// The text of a refusal for size, which says what to do; `other` for each
-/// other error, because these commands do not print its cause.
-fn size_or(error: &crate::store::StoreError, other: &str) -> String {
-    match error {
-        crate::store::StoreError::TooLarge(_) => error.to_string(),
-        _ => other.into(),
+/// A refusal for a limit of the store: its size, or the SQL budget.
+fn says_limit(error: &crate::store::StoreError) -> bool {
+    matches!(error, crate::store::StoreError::TooLarge(_)) || error.is_budget_stop()
+}
+/// The text of a refusal for a limit; `other` for each other error, because
+/// these commands do not print its cause.
+fn limit_or(error: &crate::store::StoreError, other: &str) -> String {
+    if says_limit(error) {
+        error.to_string()
+    } else {
+        other.into()
     }
 }
 

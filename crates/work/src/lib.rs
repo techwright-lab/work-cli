@@ -54,6 +54,8 @@ pub mod identity;
 pub mod inspection;
 mod interactive;
 pub mod linux_scope;
+#[cfg(test)]
+mod long_history_tests;
 pub mod ownership;
 pub mod participant_cli;
 pub mod participants;

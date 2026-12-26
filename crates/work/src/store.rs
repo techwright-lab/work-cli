@@ -20,7 +20,7 @@ pub enum StoreError {
     NativeIncomplete,
     #[error("unsafe local store or authority configuration")]
     Unsafe,
-    #[error("store database failure")]
+    #[error("{}", database_failure(.0))]
     Database(#[from] rusqlite::Error),
     #[error("local store I/O failure")]
     Io(#[from] std::io::Error),
@@ -48,7 +48,7 @@ pub enum StoreError {
     /// or reopen. Keep charge and history and reconcile; never infer rollback.
     // Open decision: the public wording. Until it is made this prints exactly
     // as `Database` does.
-    #[error("store database failure")]
+    #[error("{}", database_failure(.0))]
     CommitUncertain(#[source] rusqlite::Error),
     /// The files of a database pass the limit that Work reads. The text says
     /// what to do, because `work status` refuses with it too.
@@ -57,7 +57,22 @@ pub enum StoreError {
 }
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// Only the SQL budget interrupts a statement of Work.
+pub(crate) fn budget_stopped(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+}
+pub(crate) fn database_failure(error: &rusqlite::Error) -> &'static str {
+    if budget_stopped(error) {
+        "store SQL budget reached: Work stopped a read or write of the store that passed 200000 SQL steps or 500 ms"
+    } else {
+        "store database failure"
+    }
+}
+
 impl StoreError {
+    pub(crate) fn is_budget_stop(&self) -> bool {
+        matches!(self, Self::Database(e) | Self::CommitUncertain(e) if budget_stopped(e))
+    }
     /// What a person does after a read of the store refuses with this error;
     /// none when the text of the error says it.
     pub(crate) fn next_step(&self) -> Option<&'static str> {
@@ -1421,7 +1436,7 @@ impl Store {
         let initialization = if let Some(lock) = bootstrap {
             lock
         } else {
-            match existing_authority_for_open(registry, dir, &managed, true, true) {
+            match current_authority_with_indexes(registry, dir, &managed) {
                 Ok((schema, conn, budget, _, authority)) => {
                     return Ok(Self {
                         conn,
@@ -1728,6 +1743,7 @@ impl Store {
         }
         initialization_boundary("initialized");
         initialization.revalidate()?;
+        add_history_indexes(&dir, &conn, &budget)?;
         drop(conn);
         drop(reg);
         drop(guards);
@@ -2120,7 +2136,7 @@ fn inspect_database_readonly(dir: &Path, name: &str) -> Result<(Connection, SqlB
     )?;
     conn.busy_timeout(Duration::from_millis(500))?;
     let budget = SqlBudget::install(&conn)?;
-    let _phase = budget.enter();
+    let _phase = budget.enter_file_pass();
     query_protections(&conn)?;
     conn.execute_batch("PRAGMA query_only=ON;")?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -2143,6 +2159,7 @@ struct BudgetState {
     depth: usize,
     deadline: Option<Instant>,
     ticks: u32,
+    file_pass: bool,
     #[cfg(test)]
     origin: Option<&'static std::panic::Location<'static>>,
     #[cfg(test)]
@@ -2164,8 +2181,8 @@ impl SqlBudget {
                     return false;
                 }
                 state.ticks = state.ticks.saturating_add(1);
-                let interrupted =
-                    state.ticks >= 200 || state.deadline.is_some_and(|d| Instant::now() >= d);
+                let interrupted = (state.ticks >= 200 && !state.file_pass)
+                    || state.deadline.is_some_and(|d| Instant::now() >= d);
                 #[cfg(test)]
                 if interrupted && !state.recorded {
                     state.recorded = true;
@@ -2195,6 +2212,7 @@ impl SqlBudget {
         if state.depth == 0 {
             state.deadline = Some(Instant::now() + Duration::from_millis(500));
             state.ticks = 0;
+            state.file_pass = false;
             #[cfg(test)]
             {
                 state.origin = Some(std::panic::Location::caller());
@@ -2204,15 +2222,58 @@ impl SqlBudget {
         state.depth += 1;
         SqlPhase(self.clone())
     }
+    /// A phase for one pass over the whole file: the integrity check, or the
+    /// build of an index. Its steps grow with each record, and the limit for the
+    /// size of the file bounds them, so only the deadline stops it.
+    #[cfg_attr(test, track_caller)]
+    fn enter_file_pass(&self) -> SqlPhase {
+        let phase = self.enter();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).file_pass = true;
+        phase
+    }
 }
 impl Drop for SqlPhase {
     fn drop(&mut self) {
         let mut state = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
         state.depth -= 1;
         if state.depth == 0 {
+            #[cfg(test)]
+            phase_steps::ended(&state);
             state.deadline = None;
             state.ticks = 0;
         }
+    }
+}
+/// The SQL steps of each outermost phase on this thread, as the budget counts
+/// them: whole thousands of one statement.
+#[cfg(test)]
+pub(crate) mod phase_steps {
+    use std::cell::RefCell;
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Phase {
+        pub(crate) file: &'static str,
+        pub(crate) line: u32,
+        pub(crate) steps: u32,
+        pub(crate) file_pass: bool,
+    }
+    thread_local! { static PHASES: RefCell<Option<Vec<Phase>>> = const { RefCell::new(None) }; }
+    pub(crate) fn record<T>(run: impl FnOnce() -> T) -> (T, Vec<Phase>) {
+        PHASES.with(|slot| assert!(slot.borrow_mut().replace(Vec::new()).is_none()));
+        let result = run();
+        (result, PHASES.with(|slot| slot.take()).unwrap())
+    }
+    pub(super) fn ended(state: &super::BudgetState) {
+        let origin = state.origin.unwrap();
+        PHASES.with(|slot| {
+            if let Some(phases) = slot.borrow_mut().as_mut() {
+                phases.push(Phase {
+                    file: origin.file(),
+                    line: origin.line(),
+                    steps: state.ticks * 1000,
+                    file_pass: state.file_pass,
+                });
+            }
+        });
     }
 }
 fn query_protections(conn: &Connection) -> Result<()> {
@@ -2248,6 +2309,34 @@ type ExistingAuthority = (
     usize,
     Arc<AuthorityIdentity>,
 );
+/// The established authority of `open_registered`. A schema-17 store of an older
+/// Work gets the history indexes here, once.
+fn current_authority_with_indexes(
+    registry: &Path,
+    dir: &Path,
+    managed: &[PathBuf],
+) -> Result<ExistingAuthority> {
+    let open = || existing_authority_for_open(registry, dir, managed, true, true);
+    let current = open()?;
+    if has_history_indexes(&current.1)? {
+        return Ok(current);
+    }
+    drop(current);
+    // A new index changes the schema cookie, which a running command compares, so
+    // no other command can have the store open. When one has, this command reads
+    // without the indexes, as the older Work did, and a later one adds them.
+    match ExclusiveInitialization::acquire(registry, false) {
+        Ok(initialization) => {
+            let conn = database(dir, "store.sqlite", false, false)?;
+            let budget = SqlBudget::install(&conn)?;
+            initialization.revalidate()?;
+            add_history_indexes(dir, &conn, &budget)?;
+        }
+        Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error),
+    }
+    open()
+}
 fn existing_authority_for_open(
     registry: &Path,
     dir: &Path,
@@ -2342,6 +2431,53 @@ fn existing_authority_for_open(
     } else {
         Ok((schema, conn, budget, output_bytes, readonly_authority))
     }
+}
+/// Indexes for the reads that select a few rows from the whole history. They
+/// change no result, so they are no part of the schema version: an older Work
+/// reads and writes a store that has them, and SQLite keeps them complete.
+/// A query uses an expression index only when it has the same expression.
+const HISTORY_INDEXES: [(&str, &str); 4] = [
+    (
+        "outbox_checkout",
+        "outbox(json_extract(payload,'$.checkout'))",
+    ),
+    (
+        "outbox_removal_operation",
+        "outbox(json_extract(payload,'$.operation')) WHERE json_extract(payload,'$.type')='interactive_removal'",
+    ),
+    ("checkouts_repository", "checkouts(repository)"),
+    (
+        "checkouts_live",
+        "checkouts(actor,task,repository,owner) WHERE state!='retired'",
+    ),
+];
+fn has_history_indexes(conn: &Connection) -> Result<bool> {
+    for (name, _) in HISTORY_INDEXES {
+        let found: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='index')",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Each index is its own transaction: one that is missing after a crash is added
+/// by the next open. The indexes take less than a quarter of the file. A store
+/// that has no room for them stays as it is, because each command refuses a store
+/// above the limit and nothing makes it smaller.
+fn add_history_indexes(dir: &Path, conn: &Connection, budget: &SqlBudget) -> Result<()> {
+    let size = StoreSize::measure(dir, "store.sqlite")?;
+    if size.total_bytes + size.database_bytes / 4 > size.limit_bytes {
+        return Ok(());
+    }
+    for (name, on) in HISTORY_INDEXES {
+        let _phase = budget.enter_file_pass();
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {on}"))?;
+    }
+    Ok(())
 }
 fn validate_existing_schema(conn: &Connection, version: i64) -> Result<()> {
     if version >= 17 {

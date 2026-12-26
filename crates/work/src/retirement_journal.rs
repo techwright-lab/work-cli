@@ -247,9 +247,8 @@ pub(crate) fn operation_reserved(conn: &Connection, operation: &str) -> Result<b
     )?)
 }
 
-/// Check every child in one roster in the caller's existing read snapshot.
-/// The append-only outbox has no operation index: scan it once, probing the
-/// participant primary key, rather than rescanning all events for each child.
+/// Check every child in one roster in the caller's existing read snapshot: scan
+/// the removal events once, probing the participant primary key.
 /// EXISTS streams the evidence without collecting historical operation IDs.
 pub(crate) fn participant_operations_reserved(conn: &Connection, group: &str) -> Result<bool> {
     if schema_version(conn)? < 16 {
@@ -419,19 +418,17 @@ fn resolve_scope(tx: &Connection, scope: &Scope) -> Result<Vec<Uuid>> {
     Ok(ids.into_iter().collect())
 }
 
+/// The checkouts that are charged to one of `repos`, or to a repository that an
+/// alias row pairs with it.
 fn repository_checkouts(tx: &Connection, repos: &BTreeSet<String>) -> Result<BTreeSet<Uuid>> {
     let mut ids = BTreeSet::new();
+    let mut stmt = tx.prepare(
+        "SELECT id FROM checkouts WHERE repository IN (
+            SELECT ?1
+            UNION SELECT alias FROM repository_aliases WHERE alias=?1 OR common=?1
+            UNION SELECT common FROM repository_aliases WHERE alias=?1 OR common=?1)",
+    )?;
     for repo in repos {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM checkouts WHERE repository=?1
-             OR repository IN (SELECT alias FROM repository_aliases WHERE alias=?1 OR common=?1)
-             OR repository IN (SELECT common FROM repository_aliases WHERE alias=?1 OR common=?1)
-             OR EXISTS (
-                SELECT 1 FROM repository_aliases a
-                WHERE (a.alias=checkouts.repository OR a.common=checkouts.repository)
-                  AND (a.alias=?1 OR a.common=?1)
-             )",
-        )?;
         for row in stmt.query_map([repo.as_str()], |r| r.get::<_, String>(0))? {
             ids.insert(parse_uuid(&row?)?);
         }
