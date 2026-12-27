@@ -265,6 +265,25 @@ const NOT_FOUND: &str = "no single checkout matches";
 fn not_found() -> String {
     format!("{NOT_FOUND} the given task or ID; see work status")
 }
+/// Archives one step of old history after a command that succeeded. A failure
+/// stops only this step: the history stays in the store, and the next command
+/// tries again.
+fn trim_history() {
+    let trimmed = Config::load()
+        .map_err(|e| e.to_string())
+        .and_then(|config| {
+            crate::archive::trim(&config).map_err(|e| match e {
+                crate::store::StoreError::Io(e) => e.to_string(),
+                e => e.to_string(),
+            })
+        });
+    if let Err(reason) = trimmed {
+        eprintln!(
+            "old history of the store not archived in {}: {reason}; this command is complete, and a later one tries again",
+            crate::archive::FILE
+        );
+    }
+}
 fn start_busy(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock
 }
@@ -438,10 +457,15 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                     }
                 });
             match result {
-                Ok(report) => println!(
-                    "{}",
-                    serde_json::to_string(&report).expect("removal serialization")
-                ),
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("removal serialization")
+                    );
+                    if confirm_stopped {
+                        trim_history();
+                    }
+                }
                 Err(reason) => crate::refusal::Refusal::new(
                     "remove",
                     format!("remove held: {reason}; inspect status; no force or automatic retry"),
@@ -558,10 +582,13 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                 crate::allocate::start_with_git(&invocation, &config, request)
             });
             match result {
-                Ok(a) => println!(
-                    "{}",
-                    serde_json::to_string(&a).expect("allocation serialization")
-                ),
+                Ok(a) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&a).expect("allocation serialization")
+                    );
+                    trim_history();
+                }
                 Err(e) => {
                     let reason = if start_busy(&e) {
                         format!(
@@ -734,6 +761,7 @@ pub(crate) fn dispatch_public(args: &[std::ffi::OsString]) {
                         "{}",
                         serde_json::to_string(&report).expect("finish serialization")
                     );
+                    trim_history();
                     if report.is_held() {
                         std::process::exit(1);
                     }

@@ -2236,6 +2236,7 @@ pub(crate) fn start_observed_with_git(
         );
     }
     drop(lease);
+    crate::archive::refuse_archived(&authority.directory, r.operation)?;
     let repo = r.repository.as_ref().unwrap();
     crate::identity::query_with_git(
         git,

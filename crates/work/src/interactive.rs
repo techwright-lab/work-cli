@@ -122,13 +122,39 @@ fn resolve_in_store(store: &Store, selector: &str) -> Result<Uuid> {
     Ok(id)
 }
 
-/// Read the times of each checkout from the `at` of its timed events.
+/// The events that one SQL phase reads, a tenth of its budget.
+const PHASE_EVENTS: i64 = 1000;
+
+/// Read the times of each checkout from the `at` of its timed events. Each part
+/// of the outbox has its own SQL phase, so its length does not reach the budget.
 fn times(store: &Store) -> Result<std::collections::HashMap<String, Times>> {
+    let (first, last): (Option<i64>, Option<i64>) = {
+        let _phase = store.sql_phase();
+        let end = |end: &str| {
+            let end = format!("SELECT {end}(sequence) FROM outbox");
+            store.conn.query_row(&end, [], |r| r.get(0))
+        };
+        (end("min")?, end("max")?)
+    };
+    let mut times = std::collections::HashMap::new();
+    if let (Some(first), Some(last)) = (first, last) {
+        for from in (first..=last).step_by(PHASE_EVENTS as usize) {
+            let _phase = store.sql_phase();
+            add_times(store, from, &mut times)?;
+        }
+    }
+    Ok(times)
+}
+/// Read the times of `PHASE_EVENTS` events from the sequence `from`.
+fn add_times(
+    store: &Store,
+    from: i64,
+    times: &mut std::collections::HashMap<String, Times>,
+) -> Result<()> {
     let mut query = store.conn.prepare(
-        "SELECT json_extract(payload,'$.checkout'),json_extract(payload,'$.type'),json_extract(payload,'$.phase'),json_extract(payload,'$.at') FROM outbox WHERE json_valid(payload) AND json_type(payload,'$.at')='text' AND json_extract(payload,'$.type') IN ('reserved','task_finished','interactive_removal') ORDER BY sequence",
+        "SELECT json_extract(payload,'$.checkout'),json_extract(payload,'$.type'),json_extract(payload,'$.phase'),json_extract(payload,'$.at') FROM outbox WHERE sequence BETWEEN ?1 AND ?2 AND json_valid(payload) AND json_type(payload,'$.at')='text' AND json_extract(payload,'$.type') IN ('reserved','task_finished','interactive_removal') ORDER BY sequence",
     )?;
-    let mut rows = query.query([])?;
-    let mut times = std::collections::HashMap::<String, Times>::new();
+    let mut rows = query.query([from, from.saturating_add(PHASE_EVENTS - 1)])?;
     while let Some(row) = rows.next()? {
         let (checkout, kind, phase, at): (Option<String>, String, Option<String>, String) =
             (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
@@ -145,7 +171,7 @@ fn times(store: &Store) -> Result<std::collections::HashMap<String, Times>> {
         };
         slot.get_or_insert(at);
     }
-    Ok(times)
+    Ok(())
 }
 
 /// A checkout: its id, task, owner and state, and the record of its allocation.
@@ -198,13 +224,14 @@ pub(crate) fn status(config: &Config, live: bool) -> Result<Status> {
         return Ok(report);
     }
     let store = open(config)?;
-    // The read-only store keeps one snapshot. The rows take one SQL phase, and
-    // the reads of each checkout take their own, as finish and remove take for
-    // one checkout: those reads scan the outbox, so one phase for every
-    // checkout grows with checkouts times events and exceeds its budget.
-    let (mut times, rows) = {
+    // The read-only store keeps one snapshot. The times and the rows take their
+    // own SQL phases, and the reads of each checkout take their own, as finish
+    // and remove take for one checkout: those reads scan the outbox, so one phase
+    // for every checkout grows with checkouts times events and exceeds its budget.
+    let mut times = times(&store)?;
+    let rows = {
         let _phase = store.sql_phase();
-        (times(&store)?, rows(&store)?)
+        rows(&store)?
     };
     let mut checkouts = Vec::new();
     for (id, task, owner, state, record) in rows {
@@ -308,9 +335,10 @@ pub(crate) struct Events {
 }
 const MAX_EVENT_BYTES: i64 = 1024 * 1024;
 
-/// Read the outbox events after `after`, oldest first. Reading does not
-/// acknowledge or delete an event. Each event has `sequence`, `at` (null when
-/// the event is older than the time field) and the fields of its type.
+/// Read the outbox events after `after`, oldest first, also those that are in the
+/// archive. Reading does not acknowledge or delete an event. Each event has
+/// `sequence`, `at` (null when the event is older than the time field) and the
+/// fields of its type.
 pub(crate) fn events(config: &Config, after: i64, limit: usize) -> Result<Events> {
     let missing = |path: &std::path::Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
     let mut page = Events {
@@ -324,17 +352,41 @@ pub(crate) fn events(config: &Config, after: i64, limit: usize) -> Result<Events
         return Ok(page);
     }
     let store = open(config)?;
-    let _phase = store.sql_phase();
-    let mut query = store.conn.prepare(
+    let limit = limit.min(1000);
+    let mut payloads = std::collections::BTreeMap::new();
+    let recorded: i64;
+    {
+        let _phase = store.sql_phase();
+        recorded = store.conn.query_row(
+            "SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='outbox'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut query = store.conn.prepare(
         "SELECT sequence,length(CAST(payload AS BLOB)),payload FROM outbox WHERE sequence>?1 ORDER BY sequence LIMIT ?2",
     )?;
-    let mut rows = query.query(rusqlite::params![after, limit.min(1000) as i64])?;
-    while let Some(row) = rows.next()? {
-        let (sequence, length): (i64, i64) = (row.get(0)?, row.get(1)?);
-        if length > MAX_EVENT_BYTES {
-            return Err(StoreError::Invalid);
+        let mut rows = query.query(rusqlite::params![after, limit as i64])?;
+        while let Some(row) = rows.next()? {
+            let (sequence, length): (i64, i64) = (row.get(0)?, row.get(1)?);
+            if length > MAX_EVENT_BYTES {
+                return Err(StoreError::Invalid);
+            }
+            payloads.insert(sequence, row.get::<_, String>(2)?);
         }
-        let payload: String = row.get(2)?;
+    }
+    // The store numbers its events without a gap, so a missing number is an event
+    // in the archive. A step that archives now can leave it in both.
+    let next = after.saturating_add(payloads.len() as i64);
+    let whole = payloads.keys().copied().eq(after + 1..=next)
+        && (payloads.len() == limit || next >= recorded);
+    if !whole {
+        for (sequence, payload) in
+            crate::archive::events(&store.authority_identity().directory, after, limit)?
+        {
+            payloads.entry(sequence).or_insert(payload);
+        }
+    }
+    for (sequence, payload) in payloads.into_iter().take(limit) {
         let serde_json::Value::Object(fields) =
             serde_json::from_str(&payload).map_err(|_| StoreError::Invalid)?
         else {

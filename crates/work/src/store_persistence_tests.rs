@@ -115,6 +115,59 @@ fn a_database_above_the_limit_is_refused_for_its_size_with_what_to_do() {
     assert_eq!(crate::refusal::classify(&text), ("store_too_large", false));
 }
 
+fn wal_bytes(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join(format!("{NAME}-wal")))
+        .unwrap()
+        .len()
+}
+
+fn rows(conn: &Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+        .unwrap()
+}
+fn hold_reader(dir: &Path) -> Connection {
+    // Not a mutable open of Work: that would move the log.
+    let reader = Connection::open(dir.join(NAME)).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM entries;")
+        .unwrap();
+    reader
+}
+/// Adds one row and writes it again until the log is above `bytes`.
+fn fill_log(conn: &Connection, bytes: u64) {
+    conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    conn.execute("INSERT INTO entries VALUES(zeroblob(1000000))", [])
+        .unwrap();
+    for _ in 0..=bytes / 1_000_000 {
+        conn.execute(
+            "UPDATE entries SET value=randomblob(1000000) WHERE length(value)=1000000",
+            [],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_store_above_the_limit_for_its_log_opens_again_when_no_reader_holds_it() {
+    let (_temp, dir) = private_directory();
+    let writer = bootstrap(&dir);
+    fill_log(&writer, REPORT_DATABASE_BYTES);
+    drop(writer);
+    let reader = hold_reader(&dir);
+    let Err(error) = inspect_database_readonly(&dir, NAME) else {
+        panic!("a log above the limit was read");
+    };
+    assert!(matches!(error, StoreError::TooLarge(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("run the command again"), "{text}");
+    assert_eq!(crate::refusal::classify(&text), ("store_in_use", true));
+
+    reader.execute_batch("ROLLBACK;").unwrap();
+    let (conn, _budget, version) = inspect_database_readonly(&dir, NAME).unwrap();
+    assert_eq!((rows(&conn), version), (1, 1));
+    assert_eq!(wal_bytes(&dir), 0);
+}
+
 #[cfg(target_os = "macos")]
 mod darwin {
     use super::super::{
@@ -130,36 +183,6 @@ mod darwin {
 
     fn insert(conn: &Connection) {
         conn.execute("INSERT INTO entries VALUES(1)", []).unwrap();
-    }
-    fn wal_bytes(dir: &Path) -> u64 {
-        std::fs::metadata(dir.join(format!("{NAME}-wal")))
-            .unwrap()
-            .len()
-    }
-
-    fn rows(conn: &Connection) -> i64 {
-        conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
-            .unwrap()
-    }
-    fn hold_reader(dir: &Path) -> Connection {
-        // Not a mutable open of Work: that would move the log.
-        let reader = Connection::open(dir.join(NAME)).unwrap();
-        reader
-            .execute_batch("BEGIN; SELECT count(*) FROM entries;")
-            .unwrap();
-        reader
-    }
-    /// Adds one row and writes it again until the log is above `bytes`.
-    fn fill_log(conn: &Connection, bytes: u64) {
-        conn.execute("INSERT INTO entries VALUES(zeroblob(1000000))", [])
-            .unwrap();
-        for _ in 0..=bytes / 1_000_000 {
-            conn.execute(
-                "UPDATE entries SET value=randomblob(1000000) WHERE length(value)=1000000",
-                [],
-            )
-            .unwrap();
-        }
     }
 
     #[test]
@@ -346,27 +369,6 @@ mod darwin {
         assert_eq!(rows(&reader), 1);
         reader.execute_batch("ROLLBACK;").unwrap();
         assert_eq!(rows(&reopen(&dir)), 3);
-        assert_eq!(wal_bytes(&dir), 0);
-    }
-
-    #[test]
-    fn a_store_above_the_limit_for_its_log_opens_again_when_no_reader_holds_it() {
-        let (_temp, dir) = private_directory();
-        let writer = bootstrap(&dir);
-        fill_log(&writer, REPORT_DATABASE_BYTES);
-        drop(writer);
-        let reader = hold_reader(&dir);
-        let Err(error) = inspect_database_readonly(&dir, NAME) else {
-            panic!("a log above the limit was read");
-        };
-        assert!(matches!(error, StoreError::TooLarge(_)), "{error:?}");
-        let text = error.to_string();
-        assert!(text.contains("run the command again"), "{text}");
-        assert_eq!(crate::refusal::classify(&text), ("store_in_use", true));
-
-        reader.execute_batch("ROLLBACK;").unwrap();
-        let (conn, _budget, version) = inspect_database_readonly(&dir, NAME).unwrap();
-        assert_eq!((rows(&conn), version), (1, 1));
         assert_eq!(wal_bytes(&dir), 0);
     }
 }

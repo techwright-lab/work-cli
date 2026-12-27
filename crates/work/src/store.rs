@@ -124,11 +124,9 @@ impl StoreSize {
     fn over_limit(&self) -> bool {
         self.total_bytes > self.limit_bytes
     }
-    /// Only macOS moves the log here; on Linux SQLite does, and keeps its file.
+    /// The files are within the limit once the log is in the database.
     fn log_can_move(&self) -> bool {
-        cfg!(target_os = "macos")
-            && self.log_bytes > 0
-            && self.total_bytes - self.log_bytes <= self.limit_bytes
+        self.log_bytes > 0 && self.total_bytes - self.log_bytes <= self.limit_bytes
     }
 }
 impl std::fmt::Display for StoreSize {
@@ -142,7 +140,7 @@ impl std::fmt::Display for StoreSize {
         if self.log_can_move() {
             write!(f, "{file}-wal cannot move into {file} while another process uses the store: run the command again; if it refuses again, stop the process that lsof names for {file}")
         } else {
-            write!(f, "no work command makes it smaller: keep the store files as they are and report these sizes at {}/issues", env!("CARGO_PKG_REPOSITORY"))
+            write!(f, "no work command makes it smaller above the limit: keep the store files as they are and report these sizes at {}/issues", env!("CARGO_PKG_REPOSITORY"))
         }
     }
 }
@@ -367,7 +365,7 @@ fn private_dir(path: &Path) -> Result<PathBuf> {
     crate::authority_darwin::admit_private_directory(path, &m).map_err(|_| StoreError::Unsafe)?;
     Ok(fs::canonicalize(path)?)
 }
-fn check_file(path: &Path) -> Result<()> {
+pub(crate) fn check_file(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_file()
         || m.nlink() != 1
@@ -560,7 +558,6 @@ const DARWIN_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What SQLite reported for one explicit checkpoint, in WAL frames. While
 /// another process runs a checkpoint, `busy` is true and the counts are 0.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub(crate) struct Checkpoint {
@@ -568,7 +565,6 @@ pub(crate) struct Checkpoint {
     pub(crate) log: u64,
     pub(crate) checkpointed: u64,
 }
-#[cfg(target_os = "macos")]
 impl Checkpoint {
     pub(crate) fn complete(self) -> bool {
         !self.busy && self.checkpointed == self.log
@@ -576,7 +572,6 @@ impl Checkpoint {
 }
 /// Runs one TRUNCATE checkpoint and returns its result unjudged. A sync or I/O
 /// failure is an error; a connection that is not in WAL mode is refused.
-#[cfg(target_os = "macos")]
 pub(crate) fn checkpoint_checked(conn: &Connection) -> Result<Checkpoint> {
     let (busy, log, checkpointed): (i64, i64, i64) =
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -603,16 +598,15 @@ pub(crate) fn checkpoint_checked(conn: &Connection) -> Result<Checkpoint> {
 ///
 /// TRUNCATE, because only it makes the file of the log smaller. It never waits:
 /// it holds the writer lock, and a wait for a reader would refuse other writers.
-#[cfg(target_os = "macos")]
 fn move_log(conn: &Connection) -> Result<bool> {
     conn.busy_timeout(Duration::ZERO)?;
     let checkpoint = checkpoint_checked(conn);
     conn.busy_timeout(BUSY_WAIT)?;
     Ok(checkpoint?.complete())
 }
-/// Moves the log of a database that is above the limit, so that a store from
-/// a Work that never moved it opens again. Returns the sizes after it.
-#[cfg(target_os = "macos")]
+/// Moves the log of a database that is above the limit, so that the store opens
+/// again. On Linux SQLite moves the frames, but the file of the log keeps its
+/// size, about 4 MiB. Returns the sizes after it.
 fn move_log_above_limit(dir: &Path, name: &str) -> Result<StoreSize> {
     let start = Instant::now();
     loop {
@@ -980,7 +974,7 @@ fn validate_uninitialized(registry: &Path, dir: &Path) -> Result<()> {
 // On Apple targets std's `sync_all` is `fcntl(F_FULLFSYNC)` for any descriptor,
 // directories included, with no `fsync` fallback, so this is already the strong
 // acknowledgement. Re-read std's `File::fsync` when the toolchain pin moves.
-fn sync_dir(path: &Path) -> Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     fs::File::open(path)?.sync_all()?;
     Ok(())
 }
@@ -1008,7 +1002,7 @@ fn persist_initialization(registry: &Path, record: &Initialization) -> Result<()
 }
 
 // Only unit-test builds can interrupt the real protocol at durability boundaries.
-fn initialization_boundary(_name: &str) {
+pub(crate) fn initialization_boundary(_name: &str) {
     #[cfg(test)]
     if std::env::var("WORK_INIT_TEST_BOUNDARY").as_deref() == Ok(_name) {
         // Worker-local only: retain SIGABRT crash semantics without costly core dumps.
@@ -1091,6 +1085,13 @@ impl Store {
     pub(crate) fn authority_lease(&self) -> Result<crate::allocate::AuthorityLease> {
         self.may_acquire_lease()?;
         Ok(crate::allocate::lifecycle_lock(self)?)
+    }
+    /// Moves the log into the database and empties its file; false when another
+    /// process held some of it back.
+    pub(crate) fn move_log(&self) -> Result<bool> {
+        self.require_current()?;
+        self.require_outside_sql()?;
+        move_log(&self.conn)
     }
     pub(crate) fn writable_authority(&self) -> bool {
         self.access == StoreAccess::ReadWrite
@@ -2117,7 +2118,6 @@ fn inspect_database_readonly(dir: &Path, name: &str) -> Result<(Connection, SqlB
         }
     }
     let size = StoreSize::measure(dir, name)?;
-    #[cfg(target_os = "macos")]
     let size = if size.over_limit() && size.log_can_move() {
         move_log_above_limit(dir, name)?
     } else {
@@ -2455,7 +2455,7 @@ const HISTORY_INDEXES: [(&str, &str); 4] = [
 ];
 /// An index is missing, and the file has room: the indexes take less than a
 /// quarter of it. A store with no room stays as it is, because each command
-/// refuses a store above the limit and nothing makes it smaller.
+/// refuses a store above the limit; the archive can make room later.
 fn can_add_history_indexes(dir: &Path, conn: &Connection) -> Result<bool> {
     let mut missing = false;
     for (name, _) in HISTORY_INDEXES {
@@ -2476,6 +2476,39 @@ fn add_history_indexes(conn: &Connection, budget: &SqlBudget) -> Result<()> {
         let _phase = budget.enter_file_pass();
         conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {on}"))?;
     }
+    Ok(())
+}
+/// Deleted rows leave free pages, which new rows use, but the file keeps its
+/// size. When half of it is free, this writes it again without them.
+pub(crate) fn release_free_pages(store: Store) -> Result<()> {
+    let (free, pages): (i64, i64) = {
+        let _phase = store.sql_phase();
+        let pragma = |name| store.conn.query_row(name, [], |r| r.get(0));
+        (
+            pragma("PRAGMA freelist_count")?,
+            pragma("PRAGMA page_count")?,
+        )
+    };
+    if free * 2 < pages {
+        return Ok(());
+    }
+    let authority = store.authority_identity().clone();
+    drop(store);
+    // VACUUM changes the schema cookie, as a new index does: no other command can
+    // have the store open. When one has, a later command does this.
+    let initialization = ExclusiveInitialization::acquire(authority.registry(), false)?;
+    let conn = database(&authority.directory, "store.sqlite", false, false)?;
+    let budget = SqlBudget::install(&conn)?;
+    initialization.revalidate()?;
+    authority.revalidate_migration()?;
+    {
+        let _phase = budget.enter_file_pass();
+        query_protections(&conn)?;
+        conn.execute_batch("VACUUM")?;
+    }
+    // The new pages are in the log. The move makes the file smaller. After a stop
+    // before it, the next command that finds the files above the limit moves it.
+    move_log(&conn)?;
     Ok(())
 }
 fn validate_existing_schema(conn: &Connection, version: i64) -> Result<()> {

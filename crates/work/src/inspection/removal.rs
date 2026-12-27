@@ -673,6 +673,7 @@ fn publish(
 // Git's own refusal of modified and untracked files is the safety check. When
 // the caller discards local content, both platforms use Git's own removal.
 mod held_start;
+pub(crate) use held_start::released_history;
 mod leftover;
 mod simple;
 mod writable;

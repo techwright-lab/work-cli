@@ -23,6 +23,7 @@ pub(crate) mod test_fifo;
 pub mod admission;
 pub mod adopted;
 pub mod allocate;
+mod archive;
 mod attribution_gap;
 #[cfg(target_os = "macos")]
 mod authority_darwin;
